@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -126,6 +128,36 @@ func (s *AuthSuite) TestStaticTokenAccepted() {
 
 	s.True(rdr.Next())
 	s.NotNil(rdr.RecordBatch())
+}
+
+// The JDBC driver opens a connection with a Handshake that carries the token.
+func (s *AuthSuite) TestHandshakeChecksBearerToken() {
+	cl := s.dialClient("")
+	defer func() { _ = cl.Close() }()
+	jwtToken, err := cl.Client.AuthenticateBasicToken(context.Background(), "alice", "secret123")
+	s.Require().NoError(err)
+	md, _ := metadata.FromOutgoingContext(jwtToken)
+
+	for header, want := range map[string]codes.Code{
+		"Bearer test-secret":                   codes.OK,
+		md.Get("authorization")[0]:             codes.OK,
+		"Bearer wrong":                         codes.Unauthenticated,
+		"Bearer ":                              codes.Unauthenticated,
+		"Digest test-secret":                   codes.Unauthenticated,
+		"Bearer " + "eyJhbGciOiJub25lIn0.e30.": codes.Unauthenticated,
+	} {
+		ctx := metadata.AppendToOutgoingContext(context.Background(), "authorization", header)
+		stream, err := cl.Client.Handshake(ctx)
+		s.Require().NoError(err)
+		s.Require().NoError(stream.CloseSend())
+		_, err = stream.Recv()
+		if want == codes.OK {
+			s.ErrorIs(err, io.EOF)
+			s.Empty(stream.Trailer().Get("authorization"), "no new token is issued for a token")
+		} else {
+			s.Equal(want, status.Code(err), "%v", err)
+		}
+	}
 }
 
 func (s *AuthSuite) TestMissingTokenRejected() {

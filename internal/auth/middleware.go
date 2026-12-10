@@ -320,13 +320,21 @@ func (v *validator) authenticate(ctx context.Context) (context.Context, error) {
 
 // handshake implements the Flight Handshake exchange: Basic credentials in,
 // a freshly minted bearer token back on the response trailer.
+//
+// A bearer token is checked like on any other call and answered with nothing
+// new: the JDBC driver opens with it and then sends the same token with every
+// call, which is where its rights are decided.
 func (v *validator) handshake(srv any, ss grpc.ServerStream, handler grpc.StreamHandler) error {
 	scheme, credential, err := credentialFromContext(ss.Context())
 	if err != nil {
 		return err
 	}
 	if scheme != basicScheme {
-		return status.Error(codes.Unauthenticated, "only Basic auth is implemented for Handshake")
+		ctx, err := v.authenticate(ss.Context())
+		if err != nil {
+			return err
+		}
+		return handler(srv, &wrappedStream{ServerStream: ss, ctx: ctx})
 	}
 
 	raw, err := base64.RawStdEncoding.DecodeString(credential)

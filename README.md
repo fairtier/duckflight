@@ -159,6 +159,20 @@ databow --driver flightsql --uri grpc+tcp://localhost:31337 \
   --query "SELECT 1"
 ```
 
+JDBC (Arrow Flight SQL driver, for tools such as DBeaver or Metabase) takes the
+token as a connection property. Add `&useEncryption=false` for a server without
+TLS:
+
+```
+jdbc:arrow-flight-sql://localhost:31337/?token=my_token
+```
+
+OIDC tokens and read-only tokens work the same way in both.
+
+Two limits over JDBC, with any login: the driver (20.0.0) ignores `commit()` and
+`rollback()`, so with autocommit off every statement still commits at once, and
+statements with `?` parameters fail, because the server does not describe them.
+
 **Local users via Flight Handshake** (`AUTH_USERS`) — username/password, server mints a short-lived JWT on Handshake:
 
 ```bash
