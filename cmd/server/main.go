@@ -180,6 +180,8 @@ func run() error {
 		cfg.ReadOnly.MemoryLimit = roLimit
 	}
 
+	waitForServices(ctx, cfg, os.Getenv("OIDC_ISSUER"), 10*time.Minute, 2*time.Second)
+
 	srv, err := duckserver.New(cfg)
 	if err != nil {
 		slog.Error("failed to create server", slog.String("error", err.Error()))
