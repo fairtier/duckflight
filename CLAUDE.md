@@ -39,6 +39,7 @@ internal/
     typename.go              DuckDB logical type → SQL type name, for the table ingest creates
     readonly.go              Hardened read-only DuckDB instance (ext access off, lake READ_ONLY, config locked)
     metrics.go               Per-pool instruments (idle/max gauges, acquire duration, recycle counters)
+  notices/                   Generator for the image's THIRD_PARTY_NOTICES (build tool, not linked into the server)
   otelutil/otelutil.go       Shared OTel scope name, Tracer()/Meter(), span error recording
   telemetry/telemetry.go     OTel SDK setup: OTLP traces/logs, Prometheus metrics, stderr logs
   sqlguard/                  Parser-based statement policy (read-only allowlist, extension statements) on an isolated DuckDB instance
@@ -503,6 +504,12 @@ handle and binds to the session conn when one exists.
 
 - **Dockerfile**: multi-stage (golang:1.26 builder, debian:bookworm-slim
   runtime)
+- **Third-party notices**: the Docker build collects the Go modules' license
+  texts itself. DuckDB's and the extensions' are committed in
+  `internal/notices/native.txt`. A DuckDB bump fails
+  `TestNativeNoticesMatchDuckDB` until the pins in `internal/notices/native.go`
+  are updated and the file is regenerated with
+  `go run ./internal/notices native > native.txt && mv native.txt internal/notices/`
 - **docker-compose.yml**: full local stack (PostgreSQL, MinIO, Lakekeeper,
   DuckFlight)
 - **helm/duckflight/**: Helm chart with Deployment, Service, HPA, GRPCRoute,

@@ -70,6 +70,13 @@ RUN set -eu; \
 FROM busybox:stable AS extensions
 COPY --from=ext-download /extensions/ /extensions/
 
+# License texts of everything linked into the server or baked in as an
+# extension. Go modules are read from the module cache here; DuckDB's and the
+# extensions' texts are committed in internal/notices.
+FROM build AS notices
+COPY --from=ext-download /extensions/ /extensions/
+RUN go run ./internal/notices image /extensions > /THIRD_PARTY_NOTICES
+
 # Same Debian release as the build stage — see the note at the top.
 FROM debian:trixie-slim
 RUN apt-get update && \
@@ -78,6 +85,8 @@ RUN apt-get update && \
     useradd --no-create-home --shell /usr/sbin/nologin duckflight
 COPY --from=build /duckflight /usr/local/bin/
 COPY --from=ext-download /extensions/ /extensions/
+COPY LICENSE NOTICE /usr/share/doc/duckflight/
+COPY --from=notices /THIRD_PARTY_NOTICES /usr/share/doc/duckflight/
 ENV EXTENSION_DIR=/extensions
 USER duckflight
 EXPOSE 31337 9090

@@ -620,6 +620,7 @@ internal/
     metering.go        OpenTelemetry instruments, metered reader
     tracing.go         Span attribute keys and conventions
     logging.go         Structured Flight SQL + gRPC logging
+  notices/           Generator for the image's third-party license texts
   otelutil/          Shared instrumentation scope and span helpers
   telemetry/         OpenTelemetry SDK setup (OTLP traces/logs, Prometheus metrics)
 helm/duckflight/     Helm chart for Kubernetes deployment
@@ -630,4 +631,6 @@ docs/                Design documents for planned features
 
 ## License
 
-[Apache License 2.0](./LICENSE).
+[Apache License 2.0](./LICENSE). [NOTICE](./NOTICE) names the code adapted from
+other projects. The published image carries both in `/usr/share/doc/duckflight/`
+and the license texts of the third-party code in it in `THIRD_PARTY_NOTICES`.
