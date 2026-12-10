@@ -44,12 +44,31 @@ type bootStatement struct {
 
 // NewEngine creates a new in-memory DuckDB engine with the given config.
 func NewEngine(cfg *config.Config) (*Engine, error) {
-	boot, bestEffort := bootPlan(cfg, false)
+	once, boot, bestEffort := bootPlan(cfg, false)
+	var (
+		mu     sync.Mutex
+		booted bool
+	)
+	runOnce := func(execer driver.ExecerContext) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if booted {
+			return nil
+		}
+		if err := runBoot(execer, once); err != nil {
+			return err
+		}
+		booted = true
+		return nil
+	}
 	connector, err := duckdb.NewConnector("", func(execer driver.ExecerContext) error {
-		// Boot SQL runs for every connection the pool ever opens, not only at
-		// startup, so a fatal statement that starts failing mid-life does not
-		// crash the server: it silently shrinks the pool one replacement at a
-		// time until nothing answers. That is why bestEffort exists.
+		// This runs for every connection ever opened, not only at startup. A
+		// fatal statement that starts failing later does not crash the server;
+		// it stops ended sessions' connections from being replaced. So what
+		// DuckDB may refuse later belongs in once or bestEffort.
+		if err := runOnce(execer); err != nil {
+			return err
+		}
 		if err := runBoot(execer, boot); err != nil {
 			return err
 		}
@@ -71,15 +90,20 @@ func newEngine(connector *duckdb.Connector, cfg *config.Config, poolSize int, la
 	return &Engine{connector: connector, Pool: pool, cfg: cfg}, nil
 }
 
-// bootPlan builds the boot SQL for an engine. bestEffort statements run after
-// boot and log a failure instead of failing it.
+// bootPlan builds the boot SQL for an engine. once holds the instance-wide
+// settings DuckDB refuses to set again after they have been used, even to the
+// same value: they run before boot, for the first connection only. bestEffort
+// statements run after boot and log a failure instead of failing it.
+//
+// The other SETs are instance-wide too, but stay in boot: DuckDB accepts them
+// at any time, and repeating them undoes a client's SET memory_limit.
 //
 // readOnly builds the plan for the read-only instance, which differs in what
 // it must have in place *before* [hardenSQL] cuts it off from the outside:
 // every extension Iceberg reads need is loaded explicitly (nothing can be
 // autoloaded afterwards), the catalog is attached READ_ONLY, and nothing tries
 // to create the default namespace.
-func bootPlan(cfg *config.Config, readOnly bool) (boot, bestEffort []bootStatement) {
+func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootStatement) {
 	memoryLimit, tempDir := cfg.MemoryLimit, cfg.TempDirectory
 	if readOnly {
 		if cfg.ReadOnly.MemoryLimit != "" {
@@ -106,13 +130,13 @@ func bootPlan(cfg *config.Config, readOnly bool) (boot, bestEffort []bootStateme
 	}
 
 	if tempDir != "" {
-		boot = append(boot, bootStatement{
-			"set temp_directory", "SET temp_directory = " + quoteLiteral(tempDir),
-		})
+		// "Cannot switch temporary directory after the current one has been
+		// used", i.e. once any query has spilled.
+		once = []bootStatement{{"set temp_directory", "SET temp_directory = " + quoteLiteral(tempDir)}}
 	}
 
 	if cfg.IcebergEndpoint == "" {
-		return boot, nil
+		return once, boot, nil
 	}
 
 	extensions := []string{"iceberg"}
@@ -198,7 +222,7 @@ func bootPlan(cfg *config.Config, readOnly bool) (boot, bestEffort []bootStateme
 	// "lake.default." prefix. A connection that cannot USE it still
 	// serves fully qualified queries.
 	bestEffort = append(bestEffort, useLakeDefault)
-	return boot, bestEffort
+	return once, boot, bestEffort
 }
 
 var useLakeDefault = bootStatement{"use lake.default", "USE lake.\"default\""}

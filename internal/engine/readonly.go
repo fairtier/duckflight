@@ -50,7 +50,8 @@ func NewReadOnlyEngine(cfg *config.Config) (*Engine, error) {
 	if cfg.ReadOnly == nil {
 		return nil, fmt.Errorf("read-only engine requested without read-only config")
 	}
-	boot, bestEffort := bootPlan(cfg, true)
+	once, boot, bestEffort := bootPlan(cfg, true)
+	boot = append(once, boot...)
 	harden := hardenSQL(readOnlyAllowedDirectories(cfg))
 	var perConn []bootStatement
 	if cfg.IcebergEndpoint != "" {
