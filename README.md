@@ -630,4 +630,4 @@ docs/                Design documents for planned features
 
 ## License
 
-TODO
+[Apache License 2.0](./LICENSE).
