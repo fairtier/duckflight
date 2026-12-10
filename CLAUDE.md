@@ -112,6 +112,16 @@ failed replacement is retried (1s doubling to 30s) until it works, and
 pool that is only busy still waits without a limit. See
 `internal/engine/pool_replace_test.go`.
 
+**One query must not take the server down.** Three limits work together, and
+each covers what the others miss. `memory_limit` counts what DuckDB has in use,
+not what its allocator keeps after a free; `allocator_background_threads` gives
+that back, or the process grows with every large query until the container is
+killed. `TEMP_DIRECTORY_MAX_MIB` stays below the spill volume's size, because
+Kubernetes evicts the pod when the volume is full. A query over a limit gets
+`ResourceExhausted` with advice (`queryError`), not DuckDB's text, which suggests
+raising the limit. Percentages and the spill limit are totals for the process,
+shared with the read-only instance ([internal/config/memory.go](internal/config/memory.go)).
+
 **Read-only sessions are a second DuckDB instance.** A request whose identity
 is read-only (`AUTH_READONLY_TOKENS`, `AUTH_READONLY_USERS`, or the
 `x-duckflight-read-only: true` header, which can only restrict) is routed to a

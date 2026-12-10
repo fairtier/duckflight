@@ -95,7 +95,7 @@ All configuration is via environment variables:
 |-------------------------|-----------------|------------------------------------------------------------------------------------------------------------------------|
 | `LISTEN_ADDR`           | `0.0.0.0:31337` | gRPC listen address                                                                                                    |
 | `METRIC_ADDR`           | `0.0.0.0:9090`  | Prometheus metrics address                                                                                             |
-| `MEMORY_LIMIT`          | `1GB`           | DuckDB memory limit                                                                                                    |
+| `MEMORY_LIMIT`          | `1GB`           | DuckDB memory limit: a size, or a percentage of the container's memory limit (`60%`). The process needs more than this, so leave the container well above it. A percentage covers both instances when read-only sessions are on |
 | `MAX_THREADS`           | `4`             | DuckDB thread count                                                                                                    |
 | `QUERY_TIMEOUT`         | `30s`           | DuckDB statement timeout                                                                                               |
 | `POOL_SIZE`             | `8`             | Arrow connection pool size                                                                                             |
@@ -128,9 +128,10 @@ All configuration is via environment variables:
 | `AUTH_READONLY_USERS`   |                 | Comma-separated usernames from `AUTH_USERS` whose handshake-issued tokens are read-only (decided per request, so it also applies to tokens already issued). An unknown name refuses startup. Setting it turns read-only sessions on |
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
-| `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. It is separate from the main one: the process can use up to the sum of both     |
+| `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
 | `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all |
 | `TEMP_DIRECTORY`        |                 | DuckDB `temp_directory`. Without it an in-memory engine errors on larger-than-memory operations instead of spilling to disk |
+| `TEMP_DIRECTORY_MAX_MIB` |              | Most that queries may spill to `TEMP_DIRECTORY`, in MiB. A query that needs more fails and the server keeps running. Set it below the size of the volume. With read-only sessions on, that instance gets a quarter of it. Default: 90% of the free disk |
 | `LOG_LEVEL`             | `INFO`          | Log level: DEBUG, INFO, WARN, ERROR. `DEBUG` also puts SQL text on logs and spans                                      |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` |           | OTLP collector (`host:port`, scheme optional). Enables trace and log export; empty = traces off, logs to stderr only    |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `false`   | `true`/`1` to talk to the collector without TLS                                                                        |

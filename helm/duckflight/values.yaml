@@ -77,6 +77,10 @@ rejectClientExtensions: false
 tempDir:
   path: ""            # e.g. /tmp/duckdb
   sizeLimit: ""       # optional emptyDir sizeLimit, e.g. "2Gi"
+  # Most that queries may spill, in MiB, e.g. 1536. With a sizeLimit, keep this
+  # below it: here a query fails, at sizeLimit Kubernetes evicts the pod.
+  # 0 = 90% of the free disk.
+  maxMiB: 0
 
 auth:
   # Optional Secret containing static bearer tokens, basic-auth users, and the
@@ -108,7 +112,8 @@ readOnly:
   # Basic-auth users (from auth-users) whose sessions are read-only.
   users: []
   # Size of the read-only instance. It has its own buffer pool: budget pod
-  # memory for resources.memoryLimit + readOnly.memoryLimit.
+  # memory for resources.memoryLimit + readOnly.memoryLimit. With a percentage
+  # there, this is one too and comes out of it ("" = a quarter of it).
   poolSize: 0        # 0 = resources.poolSize
   memoryLimit: ""    # "" = resources.memoryLimit
   # Paths the read-only instance may open (DuckDB allowed_directories). Must
@@ -136,7 +141,7 @@ otel:
   insecure: false # use insecure connection
 
 resources:
-  memoryLimit: "2GB"
+  memoryLimit: "2GB" # or a percentage of limits.memory below, e.g. "60%"
   maxThreads: 4
   queryTimeout: "60s"
   poolSize: 8

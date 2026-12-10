@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -113,8 +114,14 @@ func run() error {
 		return err
 	}
 
+	tempMaxMiB, err := envInt("TEMP_DIRECTORY_MAX_MIB", 0)
+	if err != nil || tempMaxMiB < 0 {
+		err = cmp.Or(err, fmt.Errorf("TEMP_DIRECTORY_MAX_MIB must not be negative, got %d", tempMaxMiB))
+		slog.Error("invalid configuration", slog.String("error", err.Error()))
+		return err
+	}
+
 	cfg := &config.Config{
-		MemoryLimit:         envOr("MEMORY_LIMIT", "1GB"),
 		MaxThreads:          maxThreads,
 		QueryTimeout:        envOr("QUERY_TIMEOUT", "30s"),
 		PoolSize:            poolSize,
@@ -134,6 +141,7 @@ func run() error {
 		ReconcileSQLPath:       os.Getenv("RECONCILE_SQL_PATH"),
 		RejectClientExtensions: envBool("REJECT_CLIENT_EXTENSIONS"),
 		TempDirectory:          os.Getenv("TEMP_DIRECTORY"),
+		TempMaxMiB:             tempMaxMiB,
 	}
 
 	// Read-only sessions: on when a read-only credential is configured, or
@@ -147,8 +155,7 @@ func run() error {
 			return err
 		}
 		ro := &config.ReadOnlyConfig{
-			PoolSize:    roPoolSize,
-			MemoryLimit: os.Getenv("READ_ONLY_MEMORY_LIMIT"),
+			PoolSize: roPoolSize,
 		}
 		// Unset keeps the default (s3:// with Iceberg); set-but-empty means
 		// no allowlist at all, so the instance can open no file or URL.
@@ -159,6 +166,18 @@ func run() error {
 			}
 		}
 		cfg.ReadOnly = ro
+	}
+
+	// After the read-only settings: a percentage is shared between the two.
+	mainLimit, roLimit, err := config.ResolveMemoryLimits(envOr("MEMORY_LIMIT", "1GB"),
+		os.Getenv("READ_ONLY_MEMORY_LIMIT"), cfg.ReadOnly != nil, config.CgroupMemoryMax)
+	if err != nil {
+		slog.Error("invalid configuration", slog.String("error", err.Error()))
+		return err
+	}
+	cfg.MemoryLimit = mainLimit
+	if cfg.ReadOnly != nil {
+		cfg.ReadOnly.MemoryLimit = roLimit
 	}
 
 	srv, err := duckserver.New(cfg)
