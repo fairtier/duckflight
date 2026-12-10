@@ -356,6 +356,11 @@ helm install my-tenant helm/duckflight/ \
 
 The chart includes: Deployment, Service, HPA, Gateway API GRPCRoute, and Envoy Gateway BackendTrafficPolicy for consistent-hash routing on the `authorization` header.
 
+For [read-only sessions](#read-only-sessions) the chart can take two values from Secrets that exist only in the cluster:
+
+- `auth.readOnlyTokensSecret` (`name`, `key`): the read-only tokens, when they live apart from `auth.existingSecret`. Without the Secret the server starts with read-only sessions off.
+- `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected.
+
 ## Testing
 
 ```bash

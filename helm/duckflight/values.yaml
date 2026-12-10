@@ -88,6 +88,12 @@ auth:
   #   auth-users            — comma-separated user:password pairs
   #   jwt-secret            — HMAC secret used to sign handshake-issued JWTs
   existingSecret: ""
+  # Take the read-only tokens from another Secret instead, e.g. one generated
+  # next to the caller that uses it. Without the Secret the server still
+  # starts, with read-only sessions off.
+  readOnlyTokensSecret:
+    name: ""
+    key: auth-readonly-tokens
   jwtTTL: ""    # e.g. "1h"; default 1h when empty
 
 # Read-only sessions: a credential marked read-only (auth-readonly-tokens in
@@ -109,6 +115,12 @@ readOnly:
   # cover the warehouse location. Empty list = the default, "s3://" (any
   # bucket the S3 credential can read); narrow it, e.g. ["s3://warehouse/"].
   allowedDirectories: []
+  # Also allow the bucket whose name is in this Secret, as s3://<bucket>/. For
+  # deployments that only know the bucket at run time. Without the Secret, read-only queries on
+  # the lake are refused.
+  warehouseBucketSecret:
+    name: ""
+    key: bucket
 
 oidc:
   issuer: ""    # full issuer URL; enables OIDC bearer-token acceptance

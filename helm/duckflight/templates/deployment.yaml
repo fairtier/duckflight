@@ -153,12 +153,14 @@ spec:
                   name: {{ .Values.auth.existingSecret }}
                   key: auth-tokens
                   optional: true
+            {{- if not .Values.auth.readOnlyTokensSecret.name }}
             - name: AUTH_READONLY_TOKENS
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret }}
                   key: auth-readonly-tokens
                   optional: true
+            {{- end }}
             - name: AUTH_USERS
               valueFrom:
                 secretKeyRef:
@@ -171,6 +173,16 @@ spec:
                   name: {{ .Values.auth.existingSecret }}
                   key: jwt-secret
                   optional: true
+            {{- end }}
+            {{- with .Values.auth.readOnlyTokensSecret }}
+            {{- if .name }}
+            - name: AUTH_READONLY_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+                  optional: true
+            {{- end }}
             {{- end }}
             {{- with .Values.readOnly }}
             {{- if .enabled }}
@@ -189,9 +201,22 @@ spec:
             - name: READ_ONLY_MEMORY_LIMIT
               value: {{ .memoryLimit | quote }}
             {{- end }}
-            {{- if .allowedDirectories }}
+            {{- $dirs := .allowedDirectories }}
+            {{- if .warehouseBucketSecret.name }}
+            # Optional, and safe without: Kubernetes then leaves the reference
+            # below as it is, which names no bucket. Read-only queries on the
+            # lake fail, and read-write callers are not affected.
+            - name: READ_ONLY_WAREHOUSE_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .warehouseBucketSecret.name }}
+                  key: {{ .warehouseBucketSecret.key }}
+                  optional: true
+            {{- $dirs = append $dirs "s3://$(READ_ONLY_WAREHOUSE_BUCKET)/" }}
+            {{- end }}
+            {{- if $dirs }}
             - name: READ_ONLY_ALLOWED_DIRECTORIES
-              value: {{ join "," .allowedDirectories | quote }}
+              value: {{ join "," $dirs | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.auth.jwtTTL }}
