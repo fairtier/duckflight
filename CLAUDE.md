@@ -189,7 +189,7 @@ shedding a probe turns a load spike into a restart loop.
 
 | Package                                       | Version | Purpose                                  |
 |-----------------------------------------------|---------|------------------------------------------|
-| `github.com/apache/arrow-go/v18`              | v18.6.0 | Arrow types, Flight SQL server framework |
+| `github.com/apache/arrow-go/v18`              | v18.9.0 | Arrow types, Flight SQL server framework |
 | `github.com/duckdb/duckdb-go/v2`              | v2.10500.0 | DuckDB driver with Arrow interface    |
 | `github.com/prometheus/client_golang`         | v1.23.2 | Prometheus metrics                       |
 | `google.golang.org/grpc`                      | v1.81.1 | gRPC framework                           |
