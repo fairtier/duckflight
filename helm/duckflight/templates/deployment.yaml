@@ -300,16 +300,28 @@ spec:
             limits:
               memory: {{ .Values.resources.limits.memory | quote }}
               cpu: {{ .Values.resources.limits.cpu | quote }}
+          # The server waits up to 10 minutes for the catalog and the identity
+          # provider before it listens. A restart would only make that longer.
+          startupProbe:
+            grpc:
+              port: 31337
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 180
           readinessProbe:
             grpc:
               port: 31337
-            initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 5
+          # A busy or stalled machine answers late, and a restart there costs
+          # more than it helps. So only 5 minutes without any answer count as
+          # a hang.
           livenessProbe:
             grpc:
               port: 31337
-            initialDelaySeconds: 10
             periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 10
       {{- if or .Values.tls.enabled .Values.extensions.image .Values.reconcileSql.existingSecret .Values.tempDir.path }}
       volumes:
         {{- if .Values.tls.enabled }}

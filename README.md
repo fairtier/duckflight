@@ -192,6 +192,10 @@ otherwise silently disable authentication, rate limiting or the result cap. It
 logs one explicit line at startup saying which auth backends are active, or
 `AUTH DISABLED` when none are.
 
+If the catalog, its token endpoint or the OIDC issuer isn't up yet, the server
+waits for it up to 10 minutes before it listens, and logs what it is waiting
+for. Once they answer, wrong credentials still stop it at once.
+
 `AUTH_JWT_SECRET` also keys the session cookies described next: set it for
 multi-replica deployments so a cookie minted by one pod verifies on another.
 

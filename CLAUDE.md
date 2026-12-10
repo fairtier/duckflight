@@ -214,6 +214,19 @@ signature verification and JWKS lookups are themselves rate limited. Health
 RPCs bypass both auth and the rate limiter: probes can't carry tokens, and
 shedding a probe turns a load spike into a restart loop.
 
+**Startup waits for other services** (`cmd/server/wait.go`). The engine needs
+the catalog and its token endpoint to start, and `OIDC_ISSUER` if set. The
+server waits up to 10 minutes for them to answer before it listens, because
+exiting adds the orchestrator's growing back-off to the outage. Any HTTP answer
+except 502, 503 and 504 ends the waiting, so wrong credentials still fail at
+once. A wrong host name looks like a service that is not up yet and fails only
+after the 10 minutes.
+
+**Probes** (`helm/duckflight/templates/deployment.yaml`): the startup probe
+allows 15 minutes, longer than that waiting. Liveness allows 5 minutes without
+an answer, because on a machine stalled by memory or disk pressure a restart
+makes the outage longer.
+
 ## Key Dependencies
 
 | Package                                       | Version | Purpose                                  |
