@@ -177,30 +177,42 @@ otherwise silently disable authentication, rate limiting or the result cap. It
 logs one explicit line at startup saying which auth backends are active, or
 `AUTH DISABLED` when none are.
 
-Each client gets its own server-side session, and with it a dedicated DuckDB
-connection holding its temp tables, `SET` overrides and transactions. Session
-identity comes from the handshake-issued JWT for `AUTH_USERS`. For
-`AUTH_TOKENS`/OIDC the server mints an HMAC-signed session cookie
-(`arrow_flight_session_id`) on first contact; a client that echoes it keeps a
-stable per-client session no matter which connection — or which L7 proxy — its
-requests arrive on. The request that obtains the cookie still runs on the
-fallback session (token + peer address), so connection-local state created on
-the very first RPC does not carry over. Clients that never echo cookies keep
-the fallback behavior entirely: behind a proxy that pools upstream connections,
-such clients sharing a single token may share a session — give them their own
-tokens, or enable cookies. `CloseSession` releases the server-side session;
-the cookie stays valid and simply names a fresh session on next use.
+`AUTH_JWT_SECRET` also keys the session cookies described next: set it for
+multi-replica deployments so a cookie minted by one pod verifies on another.
 
-Enabling cookie echo per client:
+### Sessions: when a client needs cookies
 
-- **ADBC** (all languages): `--option "adbc.flight.sql.rpc.with_cookie_middleware=true"` (off by default)
-- **JDBC**: the Arrow Flight SQL driver handles cookies by default (`retainCookies=true`)
-- **arrow-go**: pass `flight.NewClientCookieMiddleware()` when constructing the client
+A session is one DuckDB connection of the client's own. It keeps temporary
+tables, `SET`/`USE` and a SQL `BEGIN` from one statement to the next. The server
+knows a client by its login (`AUTH_USERS`: user and password) or, with a token
+(`AUTH_TOKENS`, OIDC), by the session cookie `arrow_flight_session_id` that it
+sends with its first answer. It never goes by the network address.
 
-`AUTH_JWT_SECRET` also keys the cookie HMAC: set it for multi-replica
-deployments so a cookie minted by one pod verifies on another. Without it each
-process uses a random key, and foreign cookies just fall back to
-peer-address-derived sessions.
+A client that uses a token and does not return the cookie has no session. Every
+call then runs on a clean connection:
+
+| Without a session | |
+|---|---|
+| Queries, prepared statements, parameters, bulk ingest, cancel | work |
+| Flight SQL transactions (ADBC with autocommit off) | work, including temporary tables and settings inside them |
+| Several statements in one script | share one connection |
+| Temporary tables, `SET`, `USE` between statements | are gone with the next statement |
+| `BEGIN` as a statement of its own | is refused, because nothing would be left to commit |
+| ADBC bulk ingest with autocommit off | commits at once: the driver does not say which transaction it belongs to |
+
+Turn cookies on if you need any of the last three:
+
+- **ADBC** (all languages): `adbc.flight.sql.rpc.with_cookie_middleware=true` as
+  a database option; it is off by default. In Python:
+  `dbapi.connect(uri, db_kwargs={"adbc.flight.sql.rpc.with_cookie_middleware": "true", ...})`
+- **JDBC** (Arrow Flight SQL driver): on by default (`retainCookies=true`)
+- **arrow-go**: pass `flight.NewClientCookieMiddleware()` when creating the client
+
+The first call has no cookie yet, so a setting made by it is lost; a transaction
+begun by it is not. `CloseSession` ends the session, and the cookie then names a
+new one. A session that is idle for 10 minutes ends, or earlier if every
+connection is taken and another client needs one; an open transaction is rolled
+back, and the client's next call in it says so.
 
 **OIDC** (`OIDC_ISSUER`) — clients fetch JWTs directly from your IdP; the server validates against its JWKS. ADBC's FlightSQL driver handles the OAuth2 flow including refresh:
 

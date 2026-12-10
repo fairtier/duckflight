@@ -185,6 +185,14 @@ func (m *Manager) pinConn(ctx context.Context, span trace.Span) (*engine.ArrowCo
 	return m.pool.Acquire(ctx)
 }
 
+// Borrow takes a pool connection for a single call made outside any session.
+// Like a new session it may reclaim an idle one's connection: a pool held by
+// idle sessions would otherwise keep such calls waiting for the idle timeout.
+// The caller gives it back with [engine.ArrowPool.Release].
+func (m *Manager) Borrow(ctx context.Context) (*engine.ArrowConn, error) {
+	return m.pinConn(ctx, trace.SpanFromContext(ctx))
+}
+
 // reclaimIdle evicts the least recently used session that isn't currently
 // serving a request, returning its connection to the pool. Reports whether it
 // evicted anything.

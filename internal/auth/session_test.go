@@ -54,17 +54,6 @@ func newSessionTestServer(t *testing.T) (string, *server.DuckFlightSQLServer) {
 	return fs.Addr().String(), srv
 }
 
-func dialToken(t *testing.T, addr string) *flightsql.Client {
-	t.Helper()
-	cl, err := flightsql.NewClient(addr, nil, nil,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithPerRPCCredentials(bearerToken{token: sharedTestToken}),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cl.Close() })
-	return cl
-}
-
 func execQuery(ctx context.Context, cl *flightsql.Client, query string) error {
 	info, err := cl.Execute(ctx, query)
 	if err != nil {
@@ -80,22 +69,16 @@ func execQuery(ctx context.Context, cl *flightsql.Client, query string) error {
 	return rdr.Err()
 }
 
-// TestSharedTokenDoesNotShareSession is the regression test for session
-// identity. Deriving the session id from the token alone collapses every
-// client presenting that token onto a single pinned DuckDB connection: one
-// analyst's temp tables and SET overrides become visible to another, one
-// connection's COMMIT commits another's uncommitted writes, and all of them
-// serialize behind a single session mutex.
-//
-// Two independent clients sharing one static token must get independent
-// sessions, which shows up as one client's temp table being invisible to the
-// other.
+// TestSharedTokenDoesNotShareSession: two independent clients sharing one
+// static token get independent sessions, which shows up as one client's temp
+// table being invisible to the other. See nosession_test.go for clients that
+// keep no cookies.
 func TestSharedTokenDoesNotShareSession(t *testing.T) {
 	addr, _ := newSessionTestServer(t)
 	ctx := context.Background()
 
-	clientA := dialToken(t, addr)
-	clientB := dialToken(t, addr)
+	clientA := newSessionClient(t, addr)
+	clientB := newSessionClient(t, addr)
 
 	require.NoError(t, execQuery(ctx, clientA, "CREATE TEMP TABLE scratch_a (id INTEGER)"))
 	require.NoError(t, execQuery(ctx, clientA, "INSERT INTO scratch_a VALUES (1)"))
@@ -113,9 +96,7 @@ func TestCloseSessionConcurrentWithRPC(t *testing.T) {
 	addr, srv := newSessionTestServer(t)
 	ctx := context.Background()
 
-	cl := dialToken(t, addr)
-	// Establish the session first.
-	require.NoError(t, execQuery(ctx, cl, "SELECT 1"))
+	cl := newSessionClient(t, addr)
 
 	var wg sync.WaitGroup
 	const rounds = 40
@@ -153,7 +134,7 @@ func TestCloseSessionConcurrentWithRPC(t *testing.T) {
 func TestSessionPinsConnectionAcrossCalls(t *testing.T) {
 	addr, _ := newSessionTestServer(t)
 	ctx := context.Background()
-	cl := dialToken(t, addr)
+	cl := newSessionClient(t, addr)
 
 	require.NoError(t, execQuery(ctx, cl, "CREATE TEMP TABLE pinned (id INTEGER)"))
 	require.NoError(t, execQuery(ctx, cl, "INSERT INTO pinned VALUES (42)"))
@@ -174,10 +155,17 @@ func dialTokenWithCookies(t *testing.T, addr string, jar flight.CookieMiddleware
 	return cl
 }
 
-// TestCookieSharesSessionAcrossConnections proves the property peer-address
-// derivation cannot provide: with a shared cookie jar, one logical client's
-// session survives across two separate TCP connections (distinct peer
-// addresses — exactly what an L7 proxy's connection pooling destroys).
+// newSessionClient dials a client that keeps cookies and has already received
+// its session cookie.
+func newSessionClient(t *testing.T, addr string) *flightsql.Client {
+	t.Helper()
+	cl := dialTokenWithCookies(t, addr, flight.NewCookieMiddleware())
+	require.NoError(t, execQuery(context.Background(), cl, "SELECT 1"))
+	return cl
+}
+
+// TestCookieSharesSessionAcrossConnections: with a shared cookie jar, one
+// logical client's session survives across two separate TCP connections.
 func TestCookieSharesSessionAcrossConnections(t *testing.T) {
 	addr, _ := newSessionTestServer(t)
 	ctx := context.Background()
@@ -185,9 +173,7 @@ func TestCookieSharesSessionAcrossConnections(t *testing.T) {
 	jar := flight.NewCookieMiddleware()
 	clientA := dialTokenWithCookies(t, addr, jar)
 
-	// The first request runs on the peer-derived session and harvests the
-	// cookie; everything after runs on the cookie session. This warm-up also
-	// documents the accepted one-time transition.
+	// The first request has no session yet and harvests the cookie.
 	require.NoError(t, execQuery(ctx, clientA, "SELECT 1"))
 
 	require.NoError(t, execQuery(ctx, clientA, "CREATE TEMP TABLE cookie_pinned (id INTEGER)"))
@@ -211,10 +197,9 @@ func (f forgedCookie) StartCall(ctx context.Context) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, "cookie", "arrow_flight_session_id="+f.value)
 }
 
-// TestForgedCookieFallsBackToPeerDerivation: a cookie the server did not mint
-// must read as absent. Two clients presenting the same forged value keep their
-// peer-derived isolation and no RPC fails because of it.
-func TestForgedCookieFallsBackToPeerDerivation(t *testing.T) {
+// TestForgedCookieReadsAsAbsent: two clients presenting the same cookie that
+// the server did not mint stay apart, and no RPC fails because of it.
+func TestForgedCookieReadsAsAbsent(t *testing.T) {
 	addr, _ := newSessionTestServer(t)
 	ctx := context.Background()
 

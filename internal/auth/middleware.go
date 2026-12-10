@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,7 +20,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -62,9 +60,14 @@ type Identity struct {
 	Subject string
 	// SessionID pins the client to a server-side session backed by a dedicated
 	// DuckDB connection. For Handshake-issued JWTs this is a UUID generated at
-	// issue time; for OIDC and static tokens it is derived per client
-	// connection so that two clients sharing a token don't share a session.
+	// issue time; for OIDC and static tokens it comes from the session cookie.
+	// Empty for a request that sent none: it runs outside any session.
 	SessionID string
+	// NewSessionID is set when SessionID is empty: the session named by the
+	// cookie offered with this response. A transaction begun without a session
+	// opens it, so that a client that does keep the cookie finds its first
+	// transaction in its session.
+	NewSessionID string
 	// Method is which backend accepted the credential, and SessionSource which
 	// rung of the session-id precedence produced SessionID. Both are recorded
 	// on the request span: when a client reports that its temp tables vanished
@@ -90,12 +93,10 @@ const (
 const (
 	// SessionSourceJWT is a sid claim stamped into a handshake-issued JWT.
 	SessionSourceJWT = "jwt"
-	// SessionSourceCookie is a valid echoed session cookie — the rung that
-	// survives an L7 proxy pooling upstream connections.
+	// SessionSourceCookie is a valid echoed session cookie.
 	SessionSourceCookie = "cookie"
-	// SessionSourcePeer is the fallback derivation from token + peer address,
-	// which is what clients that do not echo cookies get.
-	SessionSourcePeer = "peer"
+	// SessionSourceNone is a request without either, which has no session.
+	SessionSourceNone = "none"
 )
 
 // Config bundles every auth backend the server can be wired with. Any nil/zero
@@ -308,8 +309,8 @@ func (v *validator) authenticate(ctx context.Context) (context.Context, error) {
 	)
 	if setCookie != "" {
 		// Best effort: a client without a cookie jar ignores it, and a
-		// SetHeader failure only means this request keeps its peer-derived
-		// session id — never a reason to fail the RPC.
+		// SetHeader failure only means the next request has no session
+		// either — never a reason to fail the RPC.
 		if err := grpc.SetHeader(ctx, metadata.Pairs("set-cookie", setCookie)); err != nil {
 			slog.Debug("session set-cookie not sent", slog.String("error", err.Error()))
 		}
@@ -416,10 +417,11 @@ func (v *validator) identify(ctx context.Context, token string) (Identity, strin
 		// Bind to the raw token: every static token shares the "static"
 		// subject, so binding to the subject would merge distinct tokens
 		// that happen to present the same cookie.
-		sid, setCookie, src := v.sessionForToken(ctx, token, token)
+		sid, newSID, setCookie, src := v.sessionForToken(ctx, token)
 		return Identity{
 			Subject:       "static",
 			SessionID:     sid,
+			NewSessionID:  newSID,
 			Method:        MethodStatic,
 			SessionSource: src,
 			ReadOnly:      readOnly,
@@ -442,10 +444,11 @@ func (v *validator) identify(ctx context.Context, token string) (Identity, strin
 		// Bind to issuer+subject rather than the raw token: OAuth refresh
 		// rotates the token mid-session, and rebinding on every rotation
 		// would orphan the client's temp tables and open transactions.
-		sid, setCookie, src := v.sessionForToken(ctx, token, "oidc\x00"+v.oidc.issuer+"\x00"+sub)
+		sid, newSID, setCookie, src := v.sessionForToken(ctx, "oidc\x00"+v.oidc.issuer+"\x00"+sub)
 		return Identity{
 			Subject:       sub,
 			SessionID:     sid,
+			NewSessionID:  newSID,
 			Method:        MethodOIDC,
 			SessionSource: src,
 		}, setCookie, nil
@@ -466,10 +469,11 @@ func (v *validator) identify(ctx context.Context, token string) (Identity, strin
 				ReadOnly:      v.readOnlyUsers[sub],
 			}, "", nil
 		}
-		sid, setCookie, src := v.sessionForToken(ctx, token, token)
+		sid, newSID, setCookie, src := v.sessionForToken(ctx, token)
 		return Identity{
 			Subject:       sub,
 			SessionID:     sid,
+			NewSessionID:  newSID,
 			Method:        MethodJWT,
 			SessionSource: src,
 			ReadOnly:      v.readOnlyUsers[sub],
@@ -479,47 +483,27 @@ func (v *validator) identify(ctx context.Context, token string) (Identity, strin
 	}
 }
 
-// sessionForToken resolves the session id for a bearer token that carries no
-// server-stamped session id of its own. A valid echoed cookie wins — it
-// identifies the client regardless of which socket (or L7 proxy connection)
-// the request arrived on. Otherwise this request keeps the peer-derived id
-// and a fresh cookie is minted for the next one; clients that never echo
-// cookies therefore keep the peer-derived behavior exactly.
-func (v *validator) sessionForToken(ctx context.Context, token, binding string) (sid, setCookie, source string) {
+// sessionForToken resolves the session for a bearer token that carries no
+// server-stamped session id of its own: the one named by a valid echoed
+// session cookie, or none. A fresh cookie is minted for a request without one,
+// so a client that keeps cookies has a session from its second request on.
+//
+// Nothing else about a request identifies its client. The network address is
+// not a substitute: behind an L7 proxy it is the proxy's, which many clients
+// share, and a proxy is not obliged to say that it is there.
+func (v *validator) sessionForToken(ctx context.Context, binding string) (sid, newSID, setCookie, source string) {
 	if val, ok := incomingSessionCookie(ctx); ok {
 		if id, ok := v.cookies.verify(val); ok {
-			return cookieSessionID(id, binding), "", SessionSourceCookie
+			return cookieSessionID(id, binding), "", "", SessionSourceCookie
 		}
 	}
-	sid = deriveSessionID(ctx, token)
-	mv, err := v.cookies.mint()
+	id, value, err := v.cookies.mint()
 	if err != nil {
-		slog.Warn("session cookie mint failed; using peer-derived session id", slog.String("error", err.Error()))
-		return sid, "", SessionSourcePeer
+		slog.Warn("session cookie mint failed", slog.String("error", err.Error()))
+		return "", "", "", SessionSourceNone
 	}
-	return sid, (&http.Cookie{Name: sessionCookieName, Value: mv}).String(), SessionSourcePeer
-}
-
-// deriveSessionID builds a stable, opaque session id for a bearer token that
-// carries no session id of its own (static tokens, OIDC tokens) and whose
-// request echoed no valid session cookie — it is the fallback rung under
-// [validator.sessionForToken]'s cookie lookup.
-//
-// The peer address is mixed in so the id identifies a *client connection*
-// rather than the token. Keying on the token alone would collapse every client
-// presenting the same token onto one session and therefore one pinned DuckDB
-// connection: temp tables and SET overrides would be visible across
-// principals, one connection's COMMIT would commit another's uncommitted
-// writes, and every such client would execute strictly serially behind the
-// session mutex.
-func deriveSessionID(ctx context.Context, token string) string {
-	h := sha256.New()
-	h.Write([]byte(token))
-	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
-		h.Write([]byte{0})
-		h.Write([]byte(p.Addr.String()))
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	newSID = cookieSessionID(id, binding)
+	return "", newSID, (&http.Cookie{Name: sessionCookieName, Value: value}).String(), SessionSourceNone
 }
 
 // IdentityFromContext returns the authenticated [Identity] attached by the

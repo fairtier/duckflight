@@ -33,10 +33,14 @@ type txnState struct {
 	// plane is the instance the transaction runs on. Every later RPC on it
 	// must come from a request routed to the same plane, and an anonymous
 	// transaction's connection goes back to this plane's pool.
-	plane     *plane
-	sess      *session.Session
-	createdAt time.Time
-	lastUsed  atomic.Int64 // unix nanos
+	plane *plane
+	sess  *session.Session
+	// ownSession marks a session that this transaction opened, because the
+	// client had none. Unless the client has adopted it by then, it ends with
+	// the transaction.
+	ownSession bool
+	createdAt  time.Time
+	lastUsed   atomic.Int64 // unix nanos
 
 	// mu serializes use of conn across RPCs. DuckDB connections are not
 	// goroutine-safe, and an anonymous transaction's connection is otherwise
@@ -95,8 +99,12 @@ func (ts *txnState) acquire(ctx context.Context) (*engine.ArrowConn, func(), err
 
 // BeginTransaction starts a transaction. If the caller has an authenticated
 // session, the transaction binds to that session's connection (so subsequent
-// statements without an explicit txnID still see the open transaction);
-// otherwise it pins a one-off pool connection for the txn's lifetime.
+// statements without an explicit txnID still see the open transaction). A
+// caller who is authenticated but has no session gets a new one: the one named
+// by the cookie it is being offered. If it ignores the cookie, only the returned
+// handle leads there. Being a session, it gives way like any other when idle
+// clients hold every connection. Without authentication the transaction pins a
+// one-off pool connection.
 //
 // If the underlying connection is already in a DuckDB transaction — because
 // a concurrent client layer (e.g. SQLAlchemy's dialect autobegin) ran a raw
@@ -112,7 +120,12 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 	))
 	defer span.End()
 
-	sid := auth.SessionIDFromContext(ctx)
+	id, authenticated := auth.IdentityFromContext(ctx)
+	sid := id.SessionID
+	ownSession := authenticated && sid == ""
+	if ownSession {
+		sid = id.NewSessionID
+	}
 	p, err := s.planeFor(ctx)
 	if err != nil {
 		return nil, otelutil.Failed(span, err)
@@ -142,13 +155,21 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 		ac, release = c, func() { p.engine.Pool.Release(c) }
 	}
 
+	abort := release
+	if ownSession {
+		abort = func() {
+			release()
+			p.sessions.Close(sid)
+		}
+	}
+
 	// Pre-flight: avoid issuing BEGIN if DuckDB is already in an explicit
 	// transaction on this connection (e.g. a concurrent client layer ran SQL
 	// BEGIN first). Running BEGIN inside a txn doesn't just fail — it leaves
 	// DuckDB's txn in an aborted state, breaking every subsequent statement.
 	alreadyInTxn, probeErr := ac.InExplicitTransaction(ctx)
 	if probeErr != nil {
-		release()
+		abort()
 		return nil, otelutil.Failed(span,
 			status.Errorf(codes.Internal, "failed to probe transaction state: %s", probeErr))
 	}
@@ -159,7 +180,7 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 		// borrower, and that has to hold even if the call below fails midway.
 		ac.MarkDirty()
 		if _, err := ac.ExecContext(ctx, "BEGIN TRANSACTION"); err != nil {
-			release()
+			abort()
 			return nil, otelutil.Failed(span,
 				status.Errorf(codes.Internal, "failed to begin transaction: %s", err))
 		}
@@ -169,7 +190,7 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 		rdr, err := ac.Arrow.QueryContext(ctx, "SELECT 0 FROM duckdb_tables() LIMIT 0")
 		if err != nil {
 			_, _ = ac.ExecContext(ctx, "ROLLBACK")
-			release()
+			abort()
 			return nil, otelutil.Failed(span,
 				status.Errorf(codes.Internal, "failed to initialize transaction snapshot: %s", err))
 		}
@@ -184,7 +205,7 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 
 	state := newTxnState(p)
 	if sess != nil {
-		state.sess = sess
+		state.sess, state.ownSession = sess, ownSession
 		// Drop the per-RPC session lock; future RPCs on this txn re-acquire it.
 		release()
 	} else {
@@ -262,6 +283,9 @@ func (s *DuckFlightSQLServer) EndTransaction(
 		conn := ts.conn
 		ts.conn = nil
 		release()
+		if ts.ownSession && auth.SessionIDFromContext(ctx) != ts.sess.ID {
+			ts.plane.sessions.Close(ts.sess.ID)
+		}
 		if conn != nil {
 			ts.plane.engine.Pool.Release(conn)
 		}

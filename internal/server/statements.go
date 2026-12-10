@@ -63,19 +63,30 @@ func duckDBToGRPCCode(err error) codes.Code {
 // probe ([engine.ArrowConn.InExplicitTransaction]); no SQL-string or
 // error-message substring matching is involved.
 //
+// txnID is the Flight transaction the statement runs in, if any. A lone BEGIN
+// outside both a transaction and a session is refused: its connection is gone
+// when the call returns, so the statements after it would commit one by one and
+// the client's ROLLBACK would undo nothing. (Without authentication there are
+// no sessions at all, and BEGIN stays the no-op it always was.)
+//
 // An error here must not be swallowed: executing a BEGIN we failed to check
 // recreates exactly the BEGIN-in-BEGIN abort this exists to prevent.
 //
 // When RejectClientExtensions is configured, the same pass refuses any
 // statement that installs, loads or updates an extension — see
 // [DuckFlightSQLServer.rejectExtensionStatements].
-func (s *DuckFlightSQLServer) shouldSkipTxnControl(ctx context.Context, ac *engine.ArrowConn, query string) (bool, error) {
+func (s *DuckFlightSQLServer) shouldSkipTxnControl(ctx context.Context, ac *engine.ArrowConn, query, txnID string) (bool, error) {
 	intent, stmtType := ac.ClassifyStatement(ctx, query)
 	if err := s.rejectExtensionStatements(query, stmtType); err != nil {
 		return false, err
 	}
 	if intent == engine.TxnIntentNone {
 		return false, nil
+	}
+	if intent == engine.TxnIntentBegin && txnID == "" {
+		if id, ok := auth.IdentityFromContext(ctx); ok && id.SessionID == "" {
+			return false, errBeginWithoutSession
+		}
 	}
 	inTxn, err := ac.InExplicitTransaction(ctx)
 	if err != nil {
@@ -89,6 +100,11 @@ func (s *DuckFlightSQLServer) shouldSkipTxnControl(ctx context.Context, ac *engi
 	}
 	return false, nil
 }
+
+// errBeginWithoutSession tells the client's author what to do.
+var errBeginWithoutSession = status.Error(codes.FailedPrecondition,
+	"BEGIN needs a session, and this request has none: keep the server's session cookie "+
+		"(ADBC: adbc.flight.sql.rpc.with_cookie_middleware=true), or use Flight SQL transactions")
 
 // errClientExtensions is the refusal for a client-issued INSTALL/LOAD.
 var errClientExtensions = status.Error(codes.PermissionDenied,
@@ -156,12 +172,17 @@ func genHandle() []byte {
 }
 
 // acquirePoolConn acquires a connection from p's pool, wrapping errors with
-// the appropriate gRPC status code.
+// the appropriate gRPC status code. The connection runs client SQL and then has
+// no owner, so it is marked for replacement up front: nothing the SQL leaves
+// behind reaches the next borrower, whether it succeeds, fails or is canceled.
+// Classifying the SQL instead is not enough, because a plain SELECT can change
+// settings too (`FROM enable_profiling()`).
 func (s *DuckFlightSQLServer) acquirePoolConn(ctx context.Context, p *plane) (*engine.ArrowConn, error) {
-	ac, err := p.engine.Pool.Acquire(ctx)
+	ac, err := p.sessions.Borrow(ctx)
 	if err != nil {
 		return nil, status.Errorf(codes.ResourceExhausted, "pool acquire: %s", err)
 	}
+	ac.MarkDirty()
 	return ac, nil
 }
 
@@ -176,7 +197,7 @@ func (s *DuckFlightSQLServer) acquirePoolConn(ctx context.Context, p *plane) (*e
 //     for the lifetime of the call. Lets DuckDB-native
 //     BEGIN/COMMIT/ROLLBACK, TEMP tables, SET, PRAGMA, and
 //     prepared statements work the way clients expect.
-//  3. otherwise      → a one-shot pool conn returned to the pool on release.
+//  3. otherwise      → a one-shot pool conn, replaced on release.
 func (s *DuckFlightSQLServer) acquireConn(ctx context.Context, txnID string) (*engine.ArrowConn, func(), error) {
 	// Which rung served the call is recorded on the caller's span rather than
 	// in a span of its own: routing is a property of the request, and it is
@@ -310,7 +331,7 @@ func (s *DuckFlightSQLServer) DoGetStatement(
 	// COMMIT/ROLLBACK outside one), skip it. Letting it through would either
 	// abort an in-progress txn (BEGIN-in-BEGIN) or surface a confusing error
 	// for a client whose intent is already satisfied.
-	skip, err := s.shouldSkipTxnControl(ctx, ac, query)
+	skip, err := s.shouldSkipTxnControl(ctx, ac, query, txnID)
 	if err != nil {
 		release()
 		s.tracker.Complete(handle)
@@ -401,9 +422,10 @@ func (s *DuckFlightSQLServer) DoGetStatement(
 
 	go func() {
 		defer close(ch)
+		// After the reader: it still uses the connection.
+		defer release()
 		defer metered.Release()
 		defer queryCancel()
-		defer release()
 		defer func() {
 			s.tracker.Complete(handle)
 			activeQueries.Add(ctx, -1)
@@ -471,7 +493,7 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementUpdate(
 	}
 	defer release()
 
-	skip, err := s.shouldSkipTxnControl(ctx, ac, query)
+	skip, err := s.shouldSkipTxnControl(ctx, ac, query, txnID)
 	if err != nil {
 		return 0, err
 	}
@@ -638,18 +660,28 @@ func qualifiedTableName(catalog, schema, table string) string {
 	return strings.Join(parts, ".")
 }
 
-// ingestBatch registers a single Arrow record batch as a DuckDB view and
-// executes the given SQL against it. Returns the number of affected rows.
-func ingestBatch(ctx context.Context, ac *engine.ArrowConn, rec arrow.RecordBatch, query string) (int64, error) {
+// ingestBatch registers a single Arrow record batch as the DuckDB view named
+// view and executes the given SQL against it. Returns the number of affected
+// rows.
+//
+// DuckDB creates the view in the database that all connections share, so its
+// name must be unique: another ingest using the same one would replace it with
+// its own rows, or leave it pointing at memory that has been freed.
+func ingestBatch(ctx context.Context, ac *engine.ArrowConn, rec arrow.RecordBatch, view, query string) (int64, error) {
 	recReader, err := array.NewRecordReader(rec.Schema(), []arrow.RecordBatch{rec})
 	if err != nil {
 		return 0, status.Errorf(codes.Internal, "create record reader: %s", err)
 	}
-	release, err := ac.Arrow.RegisterView(recReader, "__ingest_view")
+	release, err := ac.Arrow.RegisterView(recReader, view)
 	if err != nil {
 		return 0, status.Errorf(codes.Internal, "register arrow view: %s", err)
 	}
 	defer release()
+	defer func() {
+		// Even after a cancel. In an aborted transaction it fails, and the
+		// rollback removes the view.
+		_, _ = ac.ExecContext(context.WithoutCancel(ctx), "DROP VIEW IF EXISTS "+view)
+	}()
 
 	n, err := ac.ExecContext(ctx, query)
 	if err != nil {
@@ -659,12 +691,12 @@ func ingestBatch(ctx context.Context, ac *engine.ArrowConn, rec arrow.RecordBatc
 }
 
 // ingestAll loops over a MessageReader and ingests each batch using the given SQL.
-func ingestAll(ctx context.Context, ac *engine.ArrowConn, rdr flight.MessageReader, insertSQL string) (int64, error) {
+func ingestAll(ctx context.Context, ac *engine.ArrowConn, rdr flight.MessageReader, view, insertSQL string) (int64, error) {
 	var totalRows int64
 	for rdr.Next() {
 		rec := rdr.RecordBatch()
 		rec.Retain()
-		n, err := ingestBatch(ctx, ac, rec, insertSQL)
+		n, err := ingestBatch(ctx, ac, rec, view, insertSQL)
 		rec.Release()
 		if err != nil {
 			return totalRows, err
@@ -704,7 +736,8 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 	defer release()
 
 	target := qualifiedTableName(cmd.GetCatalog(), cmd.GetSchema(), table)
-	insertSQL := fmt.Sprintf("INSERT INTO %s SELECT * FROM __ingest_view", target)
+	view := "__ingest_" + string(genHandle())
+	insertSQL := fmt.Sprintf("INSERT INTO %s SELECT * FROM %s", target, view)
 
 	// Ingestion is the one path whose duration is driven by the client's
 	// upload rate rather than by DuckDB, so it is worth separating from the
@@ -748,22 +781,22 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 
 		// Create the table structure (empty) from the batch schema.
 		createSQL := fmt.Sprintf(
-			"CREATE TABLE IF NOT EXISTS %s AS SELECT * FROM __ingest_view WHERE false", target)
-		if _, err := ingestBatch(ctx, ac, firstRec, createSQL); err != nil {
+			"CREATE TABLE IF NOT EXISTS %s AS SELECT * FROM %s WHERE false", target, view)
+		if _, err := ingestBatch(ctx, ac, firstRec, view, createSQL); err != nil {
 			return 0, err
 		}
 
 		// Insert the first batch's data.
-		n, err := ingestBatch(ctx, ac, firstRec, insertSQL)
+		n, err := ingestBatch(ctx, ac, firstRec, view, insertSQL)
 		if err != nil {
 			return 0, err
 		}
 
 		// Insert remaining batches.
-		remaining, err := ingestAll(ctx, ac, rdr, insertSQL)
+		remaining, err := ingestAll(ctx, ac, rdr, view, insertSQL)
 		return n + remaining, err
 	}
 
 	// Non-CREATE mode: just INSERT INTO (table must already exist).
-	return ingestAll(ctx, ac, rdr, insertSQL)
+	return ingestAll(ctx, ac, rdr, view, insertSQL)
 }
