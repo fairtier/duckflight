@@ -210,9 +210,15 @@ Turn cookies on if you need any of the last three:
 
 The first call has no cookie yet, so a setting made by it is lost; a transaction
 begun by it is not. `CloseSession` ends the session, and the cookie then names a
-new one. A session that is idle for 10 minutes ends, or earlier if every
-connection is taken and another client needs one; an open transaction is rolled
-back, and the client's next call in it says so.
+new one.
+
+A session ends after 10 idle minutes. It ends earlier when every connection is
+taken and another client needs one: at any time if it is idle without an open
+transaction, and after one idle minute if it has one. The transaction is then
+rolled back, and the client's next call in it says so. ADBC with autocommit off
+always has a transaction open, so close connections you no longer use. A call
+that finds every connection held by such clients waits up to 30 seconds and then
+fails with a message that says why.
 
 **OIDC** (`OIDC_ISSUER`) — clients fetch JWTs directly from your IdP; the server validates against its JWKS. ADBC's FlightSQL driver handles the OAuth2 flow including refresh:
 

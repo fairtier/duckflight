@@ -370,27 +370,6 @@ func TestFirstTransactionIsInTheSession(t *testing.T) {
 	require.Equal(t, "1", c.mustQuery(t, "SELECT count(*) FROM rows"))
 }
 
-// TestNoSessionIdleTransactionsDoNotBlock: transactions left open by idle
-// clients must not hold every connection against everyone else.
-func TestNoSessionIdleTransactionsDoNotBlock(t *testing.T) {
-	_, connect := pooledClients(t, 2)
-	a := connect(sharedTestToken)
-	var idle []*flightsql.Txn
-	for range 2 {
-		txn, err := a.BeginTransaction(a.ctx)
-		require.NoError(t, err)
-		idle = append(idle, txn)
-	}
-	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
-	defer cancel()
-	other := &pooledClient{Client: a.Client, ctx: ctx}
-	require.Equal(t, "1", other.mustQuery(t, "SELECT 1"))
-
-	// The longest idle one gave way, and its client is told.
-	_, err := a.fetch(idle[0].Execute(a.ctx, "SELECT 1"))
-	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
-}
-
 // TestTokensNeverShareSession: two people with different tokens have nothing
 // in common, not even over one connection with one and the same cookie.
 func TestTokensNeverShareSession(t *testing.T) {

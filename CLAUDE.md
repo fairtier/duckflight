@@ -94,7 +94,11 @@ DBAPI with `autocommit=False`, JDBC) expect. Anonymous (no-auth) requests fall
 back to one-shot pool borrowing. Sessions idle longer than the resource TTL
 (`max(10m, 2 × QUERY_TIMEOUT)`) are reaped on a 1-minute tick; an RPC arriving
 on a reaped session gets a fresh one, but an open transaction bound to it fails
-with `FailedPrecondition` rather than silently continuing in autocommit. See
+with `FailedPrecondition` rather than silently continuing in autocommit. When
+the pool is empty, a new caller takes an idle session's connection: any session
+without an open transaction first, one with a transaction only after a minute
+idle. If idle transactions hold the whole pool, the caller gives up after 30s
+with `ErrHeldByTransactions`. See
 [internal/session/manager.go](internal/session/manager.go).
 
 **Ended sessions replace their connection, so boot SQL runs all the time.** A
