@@ -101,6 +101,10 @@ spec:
             {{- if .Values.tempDir.path }}
             - name: TEMP_DIRECTORY
               value: {{ .Values.tempDir.path | quote }}
+            {{- if .Values.tempDir.maxMiB }}
+            - name: TEMP_DIRECTORY_MAX_MIB
+              value: {{ .Values.tempDir.maxMiB | quote }}
+            {{- end }}
             {{- end }}
             - name: ICEBERG_ENDPOINT
               value: {{ .Values.iceberg.endpoint | quote }}

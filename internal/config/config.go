@@ -44,6 +44,10 @@ type Config struct {
 	// has no temp_directory by default, so large operations error instead of
 	// degrading to disk.
 	TempDirectory string
+	// TempMaxMiB caps what the process spills there, all instances together.
+	// A query that needs more fails. 0 is DuckDB's default, 90% of the free
+	// disk. See [Config.SpillLimits].
+	TempMaxMiB int
 
 	// Metering
 	MaxResultBytes int64

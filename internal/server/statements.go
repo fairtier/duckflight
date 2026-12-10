@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -33,6 +34,21 @@ func duckDBToGRPCCode(err error) codes.Code {
 		return codes.NotFound
 	}
 	return codes.InvalidArgument
+}
+
+// queryError is the status for a failed query. Running out of memory gets its
+// own text: DuckDB's suggests raising the limits that keep one query from
+// taking the server down, and a client cannot act on it anyway.
+func queryError(prefix string, err error) error {
+	var duckErr *duckdb.Error
+	if errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeOutOfMemory {
+		slog.Warn("query exceeded the server's memory or spill limit", slog.String("error", err.Error()))
+		return status.Error(codes.ResourceExhausted,
+			"this query needs more memory or temporary disk space than the server has free. "+
+				"Select fewer columns, filter the data earlier, or split the query into steps. "+
+				"If other large queries are running, try again when they have finished.")
+	}
+	return status.Errorf(duckDBToGRPCCode(err), "%s: %s", prefix, err)
 }
 
 // shouldSkipTxnControl reports whether a transaction-control statement
@@ -400,7 +416,7 @@ func (s *DuckFlightSQLServer) DoGetStatement(
 			queryCountAdd(ctx, "timeout")
 			return nil, nil, status.Error(codes.DeadlineExceeded, "query exceeded time limit")
 		}
-		return nil, nil, status.Errorf(duckDBToGRPCCode(err), "query execution error: %s", err)
+		return nil, nil, queryError("query execution error", err)
 	}
 	execSpan.End()
 
@@ -556,7 +572,7 @@ func (s *DuckFlightSQLServer) GetSchemaStatement(
 	}
 	rdr, err := ac.Arrow.QueryContext(ctx, probe)
 	if err != nil {
-		return nil, otelutil.Failed(span, status.Errorf(duckDBToGRPCCode(err), "query error: %s", err))
+		return nil, otelutil.Failed(span, queryError("query error", err))
 	}
 	defer rdr.Release()
 
@@ -685,7 +701,7 @@ func ingestBatch(ctx context.Context, ac *engine.ArrowConn, rec arrow.RecordBatc
 
 	n, err := ac.ExecContext(ctx, query)
 	if err != nil {
-		return 0, status.Errorf(duckDBToGRPCCode(err), "ingest error: %s", err)
+		return 0, queryError("ingest error", err)
 	}
 	return n, nil
 }

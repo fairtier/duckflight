@@ -105,10 +105,12 @@ func newEngine(connector *duckdb.Connector, cfg *config.Config, poolSize int, la
 // to create the default namespace.
 func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootStatement) {
 	memoryLimit, tempDir := cfg.MemoryLimit, cfg.TempDirectory
+	tempMax, readOnlyTempMax := cfg.SpillLimits()
 	if readOnly {
 		if cfg.ReadOnly.MemoryLimit != "" {
 			memoryLimit = cfg.ReadOnly.MemoryLimit
 		}
+		tempMax = readOnlyTempMax
 		if tempDir != "" {
 			// Two DuckDB instances must not share a spill directory: each
 			// owns and cleans up the files it creates there.
@@ -121,6 +123,12 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 		{"set autoload_known_extensions", "SET autoload_known_extensions = true"},
 		{"set memory_limit", "SET memory_limit = " + quoteLiteral(memoryLimit)},
 		{"set threads", fmt.Sprintf("SET threads = %d", cfg.MaxThreads)},
+		// memory_limit counts what DuckDB has in use, not what its allocator
+		// keeps after a free. Without these threads that only goes back to the
+		// system when a later allocation happens to trigger it, so the process
+		// grows with every large query, hundreds of MiB past memory_limit,
+		// until the container is killed.
+		{"set allocator_background_threads", "SET allocator_background_threads = true"},
 	}
 
 	if cfg.ExtensionDir != "" {
@@ -133,10 +141,17 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 		// "Cannot switch temporary directory after the current one has been
 		// used", i.e. once any query has spilled.
 		once = []bootStatement{{"set temp_directory", "SET temp_directory = " + quoteLiteral(tempDir)}}
+		if tempMax > 0 {
+			// Repeated to undo a client's own. Not in boot, because DuckDB
+			// refuses it while more than that is in use.
+			setMax := bootStatement{"set max_temp_directory_size", fmt.Sprintf("SET max_temp_directory_size = '%dMiB'", tempMax)}
+			once = append(once, setMax)
+			bestEffort = append(bestEffort, setMax)
+		}
 	}
 
 	if cfg.IcebergEndpoint == "" {
-		return once, boot, nil
+		return once, boot, bestEffort
 	}
 
 	extensions := []string{"iceberg"}

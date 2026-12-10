@@ -339,7 +339,7 @@ func (s *DuckFlightSQLServer) DoGetPreparedStatement(
 			queryCountAdd(ctx, "timeout")
 			return nil, nil, status.Error(codes.DeadlineExceeded, "query exceeded time limit")
 		}
-		return nil, nil, status.Errorf(duckDBToGRPCCode(err), "query execution error: %s", err)
+		return nil, nil, queryError("query execution error", err)
 	}
 	execSpan.End()
 
