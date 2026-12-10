@@ -1,0 +1,14 @@
+FairTier DuckFlight
+Copyright 2026 FairTier
+
+This product includes code adapted from Apache Arrow Go
+(https://github.com/apache/arrow-go), licensed under the Apache License,
+Version 2.0. The files concerned name their origin in a header comment:
+internal/server/metadata.go, internal/server/prepared.go and
+internal/server/server_test.go. Apache Arrow Go carries this notice:
+
+Apache Arrow Go
+Copyright 2016-2025 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
