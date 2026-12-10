@@ -281,7 +281,7 @@ func (s *DuckFlightSQLServer) DoGetPreparedStatement(
 
 	// Redundant BEGIN/COMMIT/ROLLBACK against the connection's current
 	// transaction state → no-op (see [shouldSkipTxnControl]).
-	skip, err := s.shouldSkipTxnControl(ctx, ac, ps.query)
+	skip, err := s.shouldSkipTxnControl(ctx, ac, ps.query, ps.txnID)
 	if err != nil {
 		release()
 		queryCountAdd(ctx, "error")
@@ -357,9 +357,10 @@ func (s *DuckFlightSQLServer) DoGetPreparedStatement(
 
 	go func() {
 		defer close(ch)
+		// After the reader: it still uses the connection.
+		defer release()
 		defer metered.Release()
 		defer queryCancel()
-		defer release()
 		defer func() {
 			activeQueries.Add(ctx, -1)
 			queryDuration.Record(ctx, time.Since(start).Seconds())
@@ -460,7 +461,7 @@ func (s *DuckFlightSQLServer) DoPutPreparedStatementUpdate(
 	}
 	defer release()
 
-	skip, err := s.shouldSkipTxnControl(ctx, ac, ps.query)
+	skip, err := s.shouldSkipTxnControl(ctx, ac, ps.query, ps.txnID)
 	if err != nil {
 		return 0, err
 	}

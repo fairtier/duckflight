@@ -58,11 +58,18 @@ func newMultiStatementClients(t *testing.T, sessions bool, poolSize int, configu
 
 	dial := func() *flightsql.Client {
 		opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+		var middleware []flight.ClientMiddleware
 		if sessions {
 			opts = append(opts, grpc.WithPerRPCCredentials(staticBearer{}))
+			middleware = append(middleware, flight.NewClientCookieMiddleware())
 		}
-		c, err := flightsql.NewClient(fs.Addr().String(), nil, nil, opts...)
+		c, err := flightsql.NewClient(fs.Addr().String(), nil, middleware, opts...)
 		require.NoError(t, err)
+		if sessions {
+			// The first answer carries the session cookie.
+			_, err = queryString(context.Background(), c, "SELECT 1")
+			require.NoError(t, err)
+		}
 		return c
 	}
 	client, verify = dial(), dial()
@@ -338,8 +345,7 @@ func TestMultiStatementLeavesTransactionOpenOnSession(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "1", got, "the script's own session sees its write")
 
-	// A token alone doesn't tell these two clients apart unless their peers
-	// differ, which two dials do.
+	// Both present the same token; the cookie tells them apart.
 	got, err = queryString(ctx, verify, count)
 	require.NoError(t, err)
 	require.Equal(t, "0", got, "another session must not")

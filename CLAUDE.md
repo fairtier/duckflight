@@ -40,7 +40,7 @@ internal/
   otelutil/otelutil.go       Shared OTel scope name, Tracer()/Meter(), span error recording
   telemetry/telemetry.go     OTel SDK setup: OTLP traces/logs, Prometheus metrics, stderr logs
   sqlguard/                  Parser-based statement policy (read-only allowlist, extension statements) on an isolated DuckDB instance
-  auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → peer)
+  auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → none)
   auth/jwt.go                HS256 token mint/verify with sid (session id) claim
   auth/cookie.go             HMAC-signed session cookie mint/verify/parse (Flight arrow_flight_session_id)
   ratelimit/middleware.go    Token-bucket rate limit flight.ServerMiddleware
@@ -70,18 +70,20 @@ test/
 (`auth.SessionIDFromContext`), every RPC for that client routes to a single
 DuckDB connection pinned by `session.Manager`. Sid precedence: a
 handshake-issued JWT's `sid` claim (a per-handshake UUID) → a valid echoed
-session cookie (`sid = sha256(cookieID ‖ binding)`) → `sha256(token + peer
-address)`. The cookie (`arrow_flight_session_id`, HMAC-signed, minted in
-`auth/cookie.go`) identifies the *client* rather than the socket, so it
-survives L7 proxies that pool upstream connections (the shipped Envoy
-GRPCRoute does) — without it, clients sharing one token behind such a proxy
-share the proxy's peer address and land on one session. Cookie echo is
+session cookie (`sid = sha256(cookieID ‖ binding)`) → none. The cookie
+(`arrow_flight_session_id`, HMAC-signed, minted in `auth/cookie.go`) is
 client-opt-in (ADBC `adbc.flight.sql.rpc.with_cookie_middleware`, JDBC default
-on); non-echoing clients keep the peer-derived fallback. The cookie's binding
+on). A token without it has **no session**: never derive one from the peer
+address, because L7 proxies put many clients on one upstream connection and not
+all of them add a header that says so. `BeginTransaction` without a session
+opens the one named by the cookie being offered (`Identity.NewSessionID`), which
+only the transaction handle leads to unless the client keeps the cookie; a lone
+SQL `BEGIN` is refused. `internal/auth/nosession_test.go` pins all of this over
+one shared connection. The cookie's binding
 is the raw token for static tokens but `issuer+subject` for OIDC, so OAuth
-token refresh keeps the session. Forged/foreign cookies read as absent (fail
-open to peer derivation — the sid mixes in the token/subject, so forging only
-selects among the forger's own sessions). arrow-go's `flight/session`
+token refresh keeps the session. Forged/foreign cookies read as absent (the
+sid mixes in the token/subject, so forging only selects among the forger's own
+sessions). arrow-go's `flight/session`
 middleware was deliberately not used: no TTL, unbounded store growth from
 non-echoing clients, panics on store errors, no identity binding. Envoy
 stickiness still hashes the `authorization` header (one token → one pod); the
@@ -92,7 +94,11 @@ DBAPI with `autocommit=False`, JDBC) expect. Anonymous (no-auth) requests fall
 back to one-shot pool borrowing. Sessions idle longer than the resource TTL
 (`max(10m, 2 × QUERY_TIMEOUT)`) are reaped on a 1-minute tick; an RPC arriving
 on a reaped session gets a fresh one, but an open transaction bound to it fails
-with `FailedPrecondition` rather than silently continuing in autocommit. See
+with `FailedPrecondition` rather than silently continuing in autocommit. When
+the pool is empty, a new caller takes an idle session's connection: any session
+without an open transaction first, one with a transaction only after a minute
+idle. If idle transactions hold the whole pool, the caller gives up after 30s
+with `ErrHeldByTransactions`. See
 [internal/session/manager.go](internal/session/manager.go).
 
 **Ended sessions replace their connection, so boot SQL runs all the time.** A
@@ -133,7 +139,9 @@ because nothing can be autoloaded after the lockdown.
 **`acquireConn` precedence** (`internal/server/statements.go`):
 1. explicit Flight transaction (`txnID != ""`) → the txn's pinned conn,
 2. session id in ctx → the session's pinned conn (lock held for the call),
-3. otherwise → one-shot pool conn.
+3. otherwise → one-shot pool conn, always replaced afterwards: the statement
+   type does not tell whether SQL changed a setting (`FROM enable_profiling()`
+   is a SELECT).
 
 **Query execution flow.** `GetFlightInfoStatement` caches the query under a
 random handle. `DoGetStatement` looks it up (the entry stays, so a
@@ -277,7 +285,7 @@ clock of a large result goes.
 **Attributes, not spans, for facts about a call.** `db.connection.source`
 (transaction/session/pool) records which rung of `acquireConn`'s precedence
 served the request — the first thing to check when a client reports a missing
-temp table. `auth.method` and `session.source` (jwt/cookie/peer) record how the
+temp table. `auth.method` and `session.source` (jwt/cookie/none) record how the
 session id was derived. `db.connection.dirty` says whether the statement will
 force the connection to be recycled. Deliberately absent: the authenticated
 subject — a username or OIDC `sub` is a user identifier and spans go to the

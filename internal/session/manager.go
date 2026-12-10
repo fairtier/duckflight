@@ -9,6 +9,7 @@ package session
 import (
 	"cmp"
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -77,9 +78,18 @@ type Manager struct {
 	tracer  trace.Tracer
 	metrics *sessionMetrics
 
+	// When idle sessions give up their connection; see pinConn. Fields so that
+	// tests can shorten them.
+	txnGrace, txnWait, reclaimEvery time.Duration
+
 	mu       sync.Mutex
 	sessions map[string]*Session
 }
+
+// ErrHeldByTransactions is returned when every connection stayed with a client
+// that is idle in an open transaction.
+var ErrHeldByTransactions = errors.New(
+	"every connection is held by a client with an open transaction; try again in a minute, or end transactions that are not needed")
 
 // NewManager creates a Manager that lazily pins connections from pool. A
 // session that has been idle longer than idleTTL is reaped and its connection
@@ -90,6 +100,10 @@ func NewManager(pool *engine.ArrowPool, idleTTL time.Duration) *Manager {
 		idleTTL:  idleTTL,
 		tracer:   otelutil.Tracer(),
 		sessions: make(map[string]*Session),
+
+		txnGrace:     time.Minute,
+		txnWait:      30 * time.Second,
+		reclaimEvery: time.Second,
 	}
 	m.metrics = newSessionMetrics(m)
 	return m
@@ -172,23 +186,60 @@ func (m *Manager) Acquire(ctx context.Context, sid string) (*Session, func(), er
 // their deadline behind sessions nobody is using; taking the least recently
 // used one instead costs that session its connection-local state but keeps the
 // server answering.
+//
+// A session with an open transaction has more to lose, so it is taken last and
+// only after txnGrace without a call. Until then the caller waits, at most
+// txnWait if idle transactions hold the whole pool.
 func (m *Manager) pinConn(ctx context.Context, span trace.Span) (*engine.ArrowConn, error) {
 	if ac, ok := m.pool.TryAcquire(); ok {
 		return ac, nil
 	}
-	if m.reclaimIdle() {
-		// An event, not a span: it is a single instant, but it explains why
-		// some other client's temp tables just vanished.
-		span.AddEvent("session.reclaimed_idle")
-		slog.Warn("pool exhausted; reclaimed the least recently used idle session")
+	m.reclaimIdle(span)
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go m.reclaimWhileWaiting(ctx, cancel, span)
+	ac, err := m.pool.Acquire(ctx)
+	if err != nil && errors.Is(context.Cause(ctx), ErrHeldByTransactions) {
+		return nil, ErrHeldByTransactions
 	}
-	return m.pool.Acquire(ctx)
+	return ac, err
 }
 
-// reclaimIdle evicts the least recently used session that isn't currently
-// serving a request, returning its connection to the pool. Reports whether it
-// evicted anything.
-func (m *Manager) reclaimIdle() bool {
+// reclaimWhileWaiting keeps looking for a session to reclaim until ctx ends,
+// which it does when the waiting caller has its connection.
+func (m *Manager) reclaimWhileWaiting(ctx context.Context, giveUp context.CancelCauseFunc, span trace.Span) {
+	ticker := time.NewTicker(m.reclaimEvery)
+	defer ticker.Stop()
+	for start := time.Now(); ; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if m.pool.Len() > 0 {
+			continue
+		}
+		if held := m.reclaimIdle(span); held >= m.pool.Cap() && time.Since(start) >= m.txnWait {
+			giveUp(ErrHeldByTransactions)
+			return
+		}
+	}
+}
+
+// Borrow takes a pool connection for a single call made outside any session.
+// Like a new session it may reclaim an idle one's connection: a pool held by
+// idle sessions would otherwise keep such calls waiting for the idle timeout.
+// The caller gives it back with [engine.ArrowPool.Release].
+func (m *Manager) Borrow(ctx context.Context) (*engine.ArrowConn, error) {
+	return m.pinConn(ctx, trace.SpanFromContext(ctx))
+}
+
+// reclaimIdle evicts one session that isn't serving a request and returns its
+// connection to the pool: the least recently used one without an open
+// transaction, or else the least recently used one idle for txnGrace. If there
+// is neither, it returns how many sessions are idle in a younger transaction.
+func (m *Manager) reclaimIdle(span trace.Span) (held int) {
 	m.mu.Lock()
 	candidates := make([]*Session, 0, len(m.sessions))
 	for _, sess := range m.sessions {
@@ -200,22 +251,55 @@ func (m *Manager) reclaimIdle() bool {
 		return cmp.Compare(a.lastUsed.Load(), b.lastUsed.Load())
 	})
 
+	var inTxn []*Session
 	for _, sess := range candidates {
-		// TryLock: a session serving a request is not idle, and must not have
-		// its connection pulled out from under it.
-		if !sess.mu.TryLock() {
-			continue
+		evicted, open := m.tryReclaim(sess, false, span)
+		if evicted {
+			return 0
 		}
-		if sess.evicted || sess.conn == nil {
-			sess.mu.Unlock()
-			continue
+		if open {
+			inTxn = append(inTxn, sess)
 		}
-		conn := m.evict(sess, evictReclaimed)
-		sess.mu.Unlock()
-		m.pool.Discard(conn)
-		return true
 	}
-	return false
+	for _, sess := range inTxn {
+		if evicted, _ := m.tryReclaim(sess, true, span); evicted {
+			return 0
+		}
+	}
+	return len(inTxn)
+}
+
+// tryReclaim evicts sess unless it is serving a request or has an open
+// transaction, which it reports. With evenInTxn a transaction idle for txnGrace
+// does not protect it.
+func (m *Manager) tryReclaim(sess *Session, evenInTxn bool, span trace.Span) (evicted, inTxn bool) {
+	// TryLock: a session serving a request is not idle, and must not have its
+	// connection pulled out from under it.
+	if !sess.mu.TryLock() {
+		return false, false
+	}
+	if sess.evicted || sess.conn == nil {
+		sess.mu.Unlock()
+		return false, false
+	}
+	// An error means an aborted transaction, which its client has yet to end.
+	open, err := sess.conn.InExplicitTransaction(context.Background())
+	open = open || err != nil
+	idle := time.Since(time.Unix(0, sess.lastUsed.Load()))
+	if open && (!evenInTxn || idle < m.txnGrace) {
+		sess.mu.Unlock()
+		return false, true
+	}
+	conn := m.evict(sess, evictReclaimed)
+	sess.mu.Unlock()
+	m.pool.Discard(conn)
+
+	// An event, not a span: it is a single instant, but it explains why some
+	// other client's temp tables just vanished.
+	span.AddEvent("session.reclaimed_idle")
+	slog.Warn("pool exhausted; reclaimed the least recently used idle session",
+		slog.Duration("idle", idle), slog.Bool("open_transaction", open))
+	return true, open
 }
 
 // dropIfEmpty removes a session that never managed to pin a connection, so a

@@ -34,7 +34,7 @@ func TestCookieMintVerifyRoundTrip(t *testing.T) {
 	ca, err := newCookieAuthority(nil)
 	require.NoError(t, err)
 
-	val, err := ca.mint()
+	_, val, err := ca.mint()
 	require.NoError(t, err)
 	id, ok := ca.verify(val)
 	require.True(t, ok)
@@ -77,7 +77,7 @@ func TestCookieKeyFollowsJWTSecret(t *testing.T) {
 	// The key is derived, never the secret itself.
 	require.NotEqual(t, secret, a.key)
 
-	val, err := a.mint()
+	_, val, err := a.mint()
 	require.NoError(t, err)
 
 	// Same secret ⇒ replicas honor each other's cookies.
@@ -96,27 +96,31 @@ func TestSessionForTokenPrecedence(t *testing.T) {
 	v := &validator{cookies: ca}
 	const token = "tok"
 
-	cookieVal, err := ca.mint()
+	_, cookieVal, err := ca.mint()
 	require.NoError(t, err)
 	cookie := sessionCookieName + "=" + cookieVal
 
-	t.Run("no cookie falls back to peer and mints", func(t *testing.T) {
+	t.Run("no cookie means no session, and mints", func(t *testing.T) {
 		ctx := cookieCtx("10.0.0.1:1")
-		sid, setCookie, src := v.sessionForToken(ctx, token, token)
-		require.Equal(t, deriveSessionID(ctx, token), sid)
+		sid, newSID, setCookie, src := v.sessionForToken(ctx, token)
+		require.Empty(t, sid)
+		require.NotEmpty(t, newSID)
 		require.NotEmpty(t, setCookie)
-		require.Equal(t, SessionSourcePeer, src)
+		require.Equal(t, SessionSourceNone, src)
 
 		sc, err := http.ParseSetCookie(setCookie)
 		require.NoError(t, err)
 		require.Equal(t, sessionCookieName, sc.Name)
 		_, ok := ca.verify(sc.Value)
 		require.True(t, ok, "minted cookie must verify")
+
+		next, _, _, _ := v.sessionForToken(cookieCtx("10.0.0.2:1", sc.Name+"="+sc.Value), token)
+		require.Equal(t, newSID, next, "the cookie names the announced session")
 	})
 
 	t.Run("valid cookie wins over peer address", func(t *testing.T) {
-		sidA, scA, srcA := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), token, token)
-		sidB, scB, srcB := v.sessionForToken(cookieCtx("10.9.9.9:1", cookie), token, token)
+		sidA, _, scA, srcA := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), token)
+		sidB, _, scB, srcB := v.sessionForToken(cookieCtx("10.9.9.9:1", cookie), token)
 		require.Equal(t, sidA, sidB, "same cookie must map to one session regardless of peer")
 		require.Empty(t, scA)
 		require.Empty(t, scB)
@@ -126,25 +130,26 @@ func TestSessionForTokenPrecedence(t *testing.T) {
 
 	t.Run("forged cookie reads as absent", func(t *testing.T) {
 		ctx := cookieCtx("10.0.0.1:1", sessionCookieName+"=forged-garbage")
-		sid, setCookie, src := v.sessionForToken(ctx, token, token)
-		require.Equal(t, deriveSessionID(ctx, token), sid)
+		sid, newSID, setCookie, src := v.sessionForToken(ctx, token)
+		require.Empty(t, sid)
+		require.NotEmpty(t, newSID)
 		require.NotEmpty(t, setCookie)
-		require.Equal(t, SessionSourcePeer, src)
+		require.Equal(t, SessionSourceNone, src)
 	})
 
 	t.Run("same cookie with different bindings diverges", func(t *testing.T) {
-		sidA, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), token, "binding-a")
-		sidB, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), token, "binding-b")
+		sidA, _, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), "binding-a")
+		sidB, _, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), "binding-b")
 		require.NotEqual(t, sidA, sidB)
 	})
 
 	t.Run("packed and split cookie headers parse", func(t *testing.T) {
-		want, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), token, token)
+		want, _, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", cookie), token)
 
-		packed, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", "foo=bar; "+cookie), token, token)
+		packed, _, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", "foo=bar; "+cookie), token)
 		require.Equal(t, want, packed)
 
-		split, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", "foo=bar", cookie), token, token)
+		split, _, _, _ := v.sessionForToken(cookieCtx("10.0.0.1:1", "foo=bar", cookie), token)
 		require.Equal(t, want, split)
 	})
 }
@@ -155,7 +160,7 @@ func TestIdentifyLocalJWTSidBeatsCookie(t *testing.T) {
 	require.NoError(t, err)
 	v := &validator{local: newLocalJWT(secret, time.Hour), cookies: ca}
 
-	cookieVal, err := ca.mint()
+	_, cookieVal, err := ca.mint()
 	require.NoError(t, err)
 	cookie := sessionCookieName + "=" + cookieVal
 

@@ -33,8 +33,7 @@ const (
 // defense-in-depth rather than load-bearing: the session id mixes the cookie
 // id with the caller's token/subject, so forging a cookie only lets an
 // attacker choose which of *their own* sessions they land in. That is why
-// every failure path here fails open to peer-address derivation instead of
-// failing the RPC.
+// every failure path here reads as "no cookie" instead of failing the RPC.
 type cookieAuthority struct {
 	key []byte
 }
@@ -42,8 +41,8 @@ type cookieAuthority struct {
 // newCookieAuthority derives the HMAC key from jwtSecret when set — cookies
 // then stay valid across replicas and restarts exactly as far as
 // handshake-issued JWTs do — and otherwise generates a per-process key, under
-// which a restart merely falls clients back to peer derivation until they
-// pick up a fresh cookie.
+// which a restart merely leaves clients without a session until they pick up a
+// fresh cookie.
 func newCookieAuthority(jwtSecret []byte) (*cookieAuthority, error) {
 	if len(jwtSecret) > 0 {
 		mac := hmac.New(sha256.New, jwtSecret)
@@ -57,16 +56,16 @@ func newCookieAuthority(jwtSecret []byte) (*cookieAuthority, error) {
 	return &cookieAuthority{key: key}, nil
 }
 
-// mint returns a fresh cookie value. RawURLEncoding contains no '=', ';' or
+// mint returns a fresh random session id and the cookie value carrying it. RawURLEncoding contains no '=', ';' or
 // ',', so the value is valid cookie-octets without quoting.
-func (ca *cookieAuthority) mint() (string, error) {
-	id := make([]byte, cookieIDLen)
+func (ca *cookieAuthority) mint() (id []byte, value string, err error) {
+	id = make([]byte, cookieIDLen)
 	if _, err := rand.Read(id); err != nil {
-		return "", err
+		return nil, "", err
 	}
 	mac := hmac.New(sha256.New, ca.key)
 	mac.Write(id)
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(id)), nil
+	return id, base64.RawURLEncoding.EncodeToString(mac.Sum(id)), nil
 }
 
 // verify returns the embedded session id if value is a cookie this server (or

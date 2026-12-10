@@ -84,7 +84,6 @@ func (s *DuckFlightSQLSuite) SetupTest() {
 	s.srv.Alloc = s.mem
 
 	// Clean up tables/views that other tests may have created.
-	s.seedSQL(`DROP VIEW IF EXISTS __ingest_view`)
 	s.seedSQL(`DROP TABLE IF EXISTS ingest_create_append`)
 	s.seedSQL(`DROP TABLE IF EXISTS ingest_multi_batch`)
 	s.seedSQL(`DROP TABLE IF EXISTS ingest_replace`)

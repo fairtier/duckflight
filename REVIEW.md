@@ -177,9 +177,10 @@ collapses), the server now mints an HMAC-signed session cookie
 echoing clients get `sid = sha256(cookieID ‖ binding)` regardless of
 transport. Binding is the raw token for static tokens (all share the "static"
 subject) and issuer+subject for OIDC (so OAuth refresh keeps the session).
-Forged cookies fail open to peer derivation — safe, because the sid mixes in
-the caller's own token/subject, so forging only selects among the forger's own
-sessions. arrow-go's `flight/session` middleware was rejected (no TTL,
+A forged cookie reads as absent, and the sid mixes in the caller's own
+token/subject, so forging only selects among the forger's own sessions. The
+peer-derived fallback of the first step is gone since: a token without a cookie
+has no session. arrow-go's `flight/session` middleware was rejected (no TTL,
 unbounded store growth from non-echoing clients, panics on store errors, no
 identity binding); the cookie layer is stateless server-side, and
 `session.Manager`'s existing lazy creation + idle reaper carry the lifecycle.
