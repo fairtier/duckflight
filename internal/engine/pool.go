@@ -261,9 +261,13 @@ func scanTxnID(ctx context.Context, ac *ArrowConn, q string) (int64, error) {
 }
 
 var (
-	errNoQueryer           = errors.New("connection does not implement driver.QueryerContext")
-	errNoExecer            = errors.New("connection does not implement driver.ExecerContext")
-	errNoBeginner          = errors.New("connection does not implement driver.ConnBeginTx")
+	errNoQueryer  = errors.New("connection does not implement driver.QueryerContext")
+	errNoExecer   = errors.New("connection does not implement driver.ExecerContext")
+	errNoBeginner = errors.New("connection does not implement driver.ConnBeginTx")
+	// ErrConnectionsMissing is returned by Acquire when no connection became
+	// free in time and some cannot be opened. The cause is in the server's
+	// log, not in the error: it can name internal endpoints.
+	ErrConnectionsMissing  = errors.New("the server cannot open new database connections; it keeps retrying")
 	errUnexpectedTxnIDType = errors.New("unexpected current_transaction_id() type")
 	// ErrPoolClosed is returned by Acquire once the pool has been closed.
 	ErrPoolClosed = errors.New("connection pool is closed")
@@ -289,6 +293,15 @@ type ArrowPool struct {
 
 	mu     sync.Mutex
 	closed bool
+	// missing counts slots whose connection could not be replaced yet. Each
+	// has a goroutine retrying it.
+	missing int
+	// done is closed with the pool and stops those goroutines.
+	done chan struct{}
+
+	// Retry delay (doubling from min to max) and how long Acquire waits while
+	// slots are missing. Fields so that tests can shorten them.
+	retryMin, retryMax, missingWait time.Duration
 	// live tracks every connection the pool owns, including ones currently
 	// checked out, so Close can shut all of them down.
 	live map[*ArrowConn]struct{}
@@ -309,6 +322,11 @@ func NewLabeledArrowPool(connector *duckdb.Connector, size int, label string) (*
 		pool:  make(chan *ArrowConn, size),
 		live:  make(map[*ArrowConn]struct{}, size),
 		label: label,
+		done:  make(chan struct{}),
+
+		retryMin:    time.Second,
+		retryMax:    30 * time.Second,
+		missingWait: 30 * time.Second,
 	}
 	// Before the boot loop below: a failure there calls Close, which stops the
 	// metrics registration.
@@ -332,19 +350,14 @@ func NewLabeledArrowPool(connector *duckdb.Connector, size int, label string) (*
 			p.Close()
 			return nil, err
 		}
-		p.track(ac)
-		p.pool <- ac
+		p.put(ac)
 	}
 	return p, nil
 }
 
-func (p *ArrowPool) track(ac *ArrowConn) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.live[ac] = struct{}{}
-}
-
-// Acquire blocks until an ArrowConn is available or ctx is canceled.
+// Acquire blocks until an ArrowConn is available or ctx is canceled. Waiting
+// for other queries has no limit of its own; waiting for connections that
+// cannot be opened ends in [ErrConnectionsMissing].
 func (p *ArrowPool) Acquire(ctx context.Context) (*ArrowConn, error) {
 	start := time.Now()
 	// The wait is measured on every path, failed ones included: an acquire that
@@ -366,14 +379,22 @@ func (p *ArrowPool) Acquire(ctx context.Context) (*ArrowConn, error) {
 	// caller's span, and it says why that span is about to look slow.
 	trace.SpanFromContext(ctx).AddEvent("pool.exhausted")
 
-	select {
-	case ac, ok := <-p.pool:
-		if !ok {
-			return nil, ErrPoolClosed
+	limit := time.NewTicker(p.missingWait)
+	defer limit.Stop()
+	for {
+		select {
+		case ac, ok := <-p.pool:
+			if !ok {
+				return nil, ErrPoolClosed
+			}
+			return ac, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-limit.C:
+			if n := p.Missing(); n > 0 {
+				return nil, fmt.Errorf("%w (%d of %d missing)", ErrConnectionsMissing, n, p.Cap())
+			}
 		}
-		return ac, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }
 
@@ -423,6 +444,10 @@ func (p *ArrowPool) Release(ac *ArrowConn) {
 // when the connection goes away, and the replacement re-runs the connector's
 // boot SQL, so it starts from exactly the same state as the originals.
 // Callers must not touch ac afterwards.
+//
+// If the replacement cannot be opened, the slot is retried in the background
+// until it can be: a pool that only ever shrinks ends with every query waiting
+// forever on a server that looks healthy.
 func (p *ArrowPool) Discard(ac *ArrowConn) {
 	p.discard(ac, recycleDiscarded)
 }
@@ -441,17 +466,51 @@ func (p *ArrowPool) discard(ac *ArrowConn, reason string) {
 		return
 	}
 
-	replacement, err := p.newConn()
-	if err != nil {
-		// Losing a connection shrinks the pool but keeps the server serving;
-		// a permanently smaller pool is far better than handing out a dirty
-		// or closed connection.
-		p.metrics.lost.Add(context.Background(), 1, MetricLabel(p.label))
-		slog.Error("failed to replace pooled connection", slog.String("error", err.Error()))
+	if p.replace() {
 		return
 	}
-	p.track(replacement)
-	p.put(replacement)
+	p.mu.Lock()
+	p.missing++
+	p.mu.Unlock()
+	go p.retryReplace()
+}
+
+// replace opens a connection and pools it. Reports whether it succeeded.
+func (p *ArrowPool) replace() bool {
+	ac, err := p.newConn()
+	if err != nil {
+		p.metrics.replaceFailed.Add(context.Background(), 1, MetricLabel(p.label))
+		slog.Error("failed to replace pooled connection; retrying",
+			slog.String("pool", p.label), slog.String("error", err.Error()))
+		return false
+	}
+	p.put(ac)
+	return true
+}
+
+func (p *ArrowPool) retryReplace() {
+	for delay := p.retryMin; ; delay = min(2*delay, p.retryMax) {
+		select {
+		case <-p.done:
+			return
+		case <-time.After(delay):
+		}
+		if p.replace() {
+			break
+		}
+	}
+	p.mu.Lock()
+	p.missing--
+	p.mu.Unlock()
+	slog.Info("replaced pooled connection after retrying", slog.String("pool", p.label))
+}
+
+// Missing returns how many of the pool's connections could not be replaced
+// yet.
+func (p *ArrowPool) Missing() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.missing
 }
 
 // put returns ac to the idle channel, or closes it if the pool is shutting
@@ -465,6 +524,7 @@ func (p *ArrowPool) put(ac *ArrowConn) {
 		// wedge the whole pool. Drop the surplus connection instead.
 		select {
 		case p.pool <- ac:
+			p.live[ac] = struct{}{}
 			p.mu.Unlock()
 			return
 		default:
@@ -494,6 +554,7 @@ func (p *ArrowPool) Close() {
 		return
 	}
 	p.closed = true
+	close(p.done)
 	p.metrics.stop()
 	conns := make([]*ArrowConn, 0, len(p.live))
 	for ac := range p.live {

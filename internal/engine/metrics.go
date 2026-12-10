@@ -28,7 +28,7 @@ const (
 type poolMetrics struct {
 	acquireDuration metric.Float64Histogram
 	recycled        metric.Int64Counter
-	lost            metric.Int64Counter
+	replaceFailed   metric.Int64Counter
 	reg             metric.Registration
 }
 
@@ -66,8 +66,9 @@ func buildPoolMetrics(meter metric.Meter, p *ArrowPool) (*poolMetrics, error) {
 		return nil, err
 	}
 
-	pm.lost, err = meter.Int64Counter("duckflight.pool.connections.lost",
-		metric.WithDescription("Connections whose replacement failed to boot, permanently shrinking the pool."),
+	// The name predates the retries: a failed replacement used to be final.
+	pm.replaceFailed, err = meter.Int64Counter("duckflight.pool.connections.lost",
+		metric.WithDescription("Failed attempts to replace a connection. Each is retried."),
 	)
 	if err != nil {
 		return nil, err
@@ -86,11 +87,19 @@ func buildPoolMetrics(meter metric.Meter, p *ArrowPool) (*poolMetrics, error) {
 		return nil, err
 	}
 
+	missing, err := meter.Int64ObservableGauge("duckflight.pool.connections.missing",
+		metric.WithDescription("Connections that could not be replaced yet. Above 0 the pool is smaller than configured."),
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	pm.reg, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		o.ObserveInt64(idle, int64(p.Len()), MetricLabel(p.label))
 		o.ObserveInt64(size, int64(p.Cap()), MetricLabel(p.label))
+		o.ObserveInt64(missing, int64(p.Missing()), MetricLabel(p.label))
 		return nil
-	}, idle, size)
+	}, idle, size, missing)
 	if err != nil {
 		return nil, err
 	}

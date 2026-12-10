@@ -95,6 +95,17 @@ on a reaped session gets a fresh one, but an open transaction bound to it fails
 with `FailedPrecondition` rather than silently continuing in autocommit. See
 [internal/session/manager.go](internal/session/manager.go).
 
+**Ended sessions replace their connection, so boot SQL runs all the time.** A
+session's connection is destroyed when it ends, and every client that doesn't
+echo the cookie or close its session (one gRPC connection per query, as
+workspace-api does) costs one replacement per query. A boot statement DuckDB
+refuses later therefore empties the pool: `SET temp_directory` did, once any
+query had spilled. Such settings go in `bootPlan`'s `once`. Independently, a
+failed replacement is retried (1s doubling to 30s) until it works, and
+`Acquire` fails with `ErrConnectionsMissing` after 30s while any are missing. A
+pool that is only busy still waits without a limit. See
+`internal/engine/pool_replace_test.go`.
+
 **Read-only sessions are a second DuckDB instance.** A request whose identity
 is read-only (`AUTH_READONLY_TOKENS`, `AUTH_READONLY_USERS`, or the
 `x-duckflight-read-only: true` header, which can only restrict) is routed to a
@@ -228,7 +239,8 @@ infrastructure underneath it.
 | `duckflight_pool_connections_max`         | Gauge     | —                                             |
 | `duckflight_pool_acquire_duration_seconds`| Histogram | —                                             |
 | `duckflight_pool_connections_recycled_total` | Counter | `reason` (dirty/discarded)                   |
-| `duckflight_pool_connections_lost_total`  | Counter   | — (replacement failed to boot; pool shrank)   |
+| `duckflight_pool_connections_lost_total`  | Counter   | — (failed replacement attempts; each is retried) |
+| `duckflight_pool_connections_missing`     | Gauge     | — (not replaced yet; above 0 the pool is short) |
 | `duckflight_sessions_active`              | Gauge     | —                                             |
 | `duckflight_sessions_created_total`       | Counter   | —                                             |
 | `duckflight_sessions_evicted_total`       | Counter   | `reason` (closed/reaped/reclaimed/shutdown)   |

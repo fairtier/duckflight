@@ -327,7 +327,7 @@ DuckFlight is instrumented with OpenTelemetry end to end.
 by default). Beyond query counts, durations and bytes there are per-result size
 and row counters, transaction and prepared-statement gauges, and the numbers
 that explain saturation: pool idle/capacity, how long acquiring a connection
-took, how many connections were recycled or lost, and how many sessions were
+took, how many connections were recycled, how many could not be replaced yet, and how many sessions were
 created or evicted (and why — `closed`, `reaped`, `reclaimed`, `shutdown`).
 
 **Traces and logs** are exported when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; logs
