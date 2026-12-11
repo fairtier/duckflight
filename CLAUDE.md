@@ -50,6 +50,7 @@ internal/
     server.go                DuckFlightSQLServer (embeds flightsql.BaseServer), SqlInfo registration, CloseSession → session.Manager.Close
     statements.go            GetFlightInfoStatement, DoGetStatement, DoPutCommandStatementUpdate, GetSchemaStatement; acquireConn routing
     prepared.go              CreatePreparedStatement, ClosePreparedStatement, DoGet/DoPut prepared
+    parameters.go            Parameter schema of prepared statements, and converting values bound in those types
     transactions.go          BeginTransaction, EndTransaction — bind to session conn when present, pool conn otherwise
     readonly.go              plane (engine + sessions) routing by identity, read-only statement check
     metadata.go              DoGetCatalogs, DoGetDBSchemas, DoGetTables, DoGetTableTypes
@@ -195,6 +196,20 @@ executes on that transaction's connection, so a rollback actually undoes it.
 The schema probe wraps the query in `SELECT * FROM (…) LIMIT 0` rather than
 appending `LIMIT 0`, which would land inside a trailing line comment and
 execute the statement at prepare time.
+
+**Parameters are described for the JDBC driver, not as DuckDB types.** The
+driver has exactly the parameters the server describes, and converts each value
+to the described Arrow type without checking that it fits. `paramArrowType`
+([internal/server/parameters.go](internal/server/parameters.go)) therefore
+describes the type that the driver fills in correctly: integers as int64 (it
+cuts a long to 32 bits), DECIMAL as float64 (for a decimal it wants a
+`BigDecimal` of exactly that scale), timestamps in milliseconds (it ignores the
+unit), TIMESTAMPTZ as text (it drops the zone), and text where DuckDB doesn't
+know. The described field carries its DuckDB type in the metadata, the client
+sends that back with its batch, and only then does `restoreParam` convert the
+value: a client that picks its own types (ADBC) gets exactly what it sent.
+DuckDB reports every parameter after the first unknown one as unknown.
+`describeParams` costs one more prepare, only for SQL with a `?` or `$` in it.
 
 **Metadata queries.** Use `information_schema` and `duckdb_constraints()`, and
 route through `acquireConn` like every other statement so a session's temp
@@ -370,6 +385,9 @@ All via environment variables. See README.md for the full table. Key ones:
   dialect and raw `adbc_driver_flightsql`. Build tag: `sqlalchemy_integration`.
   Python test sources live under `test/python/` and are embedded into the test
   binary.
+- **jdbc_integration_test.go** — part of the same suite and build tag: runs
+  `test/java/JdbcParameters.java` with the real Arrow JDBC driver in a Java
+  container, away from UTC. The driver's version and checksum are in the Go file.
 
 Test helper: `server.SeedSQL(ctx, sql)` executes setup SQL on the global engine.
 

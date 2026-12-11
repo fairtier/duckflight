@@ -1,0 +1,147 @@
+//go:build duckdb_arrow
+
+package server_test
+
+import (
+	"context"
+	"strings"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// bindJSON binds rows to a prepared statement in the types of schema.
+func (s *DuckFlightSQLSuite) bindJSON(prep *flightsql.PreparedStatement, schema *arrow.Schema, rows string) {
+	rec, _, err := array.RecordFromJSON(s.mem, schema, strings.NewReader(rows))
+	s.Require().NoError(err)
+	defer rec.Release()
+	prep.SetParameters(rec)
+}
+
+func (s *DuckFlightSQLSuite) exec(query string) {
+	_, err := s.client.ExecuteUpdate(context.Background(), query)
+	s.Require().NoError(err)
+}
+
+// queryPrepared returns the single value that prep selects, as text.
+func (s *DuckFlightSQLSuite) queryPrepared(prep *flightsql.PreparedStatement) string {
+	ctx := context.Background()
+	info, err := prep.Execute(ctx)
+	s.Require().NoError(err)
+	rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	var got []string
+	for rdr.Next() {
+		for i := range int(rdr.RecordBatch().NumRows()) {
+			got = append(got, strings.Clone(rdr.RecordBatch().Column(0).ValueStr(i)))
+		}
+	}
+	s.Require().NoError(rdr.Err())
+	return strings.Join(got, ";")
+}
+
+func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
+	ctx := context.Background()
+	s.exec(`CREATE TABLE described (i INTEGER, ub UBIGINT, h HUGEINT, d DECIMAL(10,2), f FLOAT, v VARCHAR,
+		dt DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMPTZ, bo BOOLEAN, bl BLOB, u UUID, l INTEGER[])`)
+	defer s.exec("DROP TABLE described")
+
+	for _, tc := range []struct {
+		query   string
+		types   []arrow.DataType
+		isQuery bool   // told to the client; the server never claims an update
+		dataset string // type of the first column
+	}{
+		{
+			query: "INSERT INTO described VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			types: []arrow.DataType{
+				arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Uint64, arrow.PrimitiveTypes.Float64, arrow.PrimitiveTypes.Float64,
+				arrow.PrimitiveTypes.Float32, arrow.BinaryTypes.String, arrow.FixedWidthTypes.Date32, arrow.FixedWidthTypes.Time32ms,
+				&arrow.TimestampType{Unit: arrow.Millisecond}, arrow.BinaryTypes.String, arrow.FixedWidthTypes.Boolean,
+				arrow.BinaryTypes.Binary, arrow.BinaryTypes.String, arrow.BinaryTypes.String,
+			},
+		},
+		{query: "SELECT i FROM described WHERE i = ?", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true, dataset: "int32"},
+		{query: "SELECT ?", types: []arrow.DataType{arrow.BinaryTypes.String}, isQuery: true, dataset: "utf8"},
+		// An empty text is no INTEGER, so this one is probed with NULL.
+		{query: "SELECT i FROM described WHERE ? IS NULL OR i = ?", types: []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.String}, isQuery: true, dataset: "int32"},
+		// Can't be probed at all, and is a query nevertheless.
+		{query: "EXPLAIN SELECT ?::INTEGER", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true},
+		{query: "SELECT '?'", dataset: "utf8"},
+		{query: "SELECT 1; SELECT ?"},
+	} {
+		prep, err := s.client.Prepare(ctx, tc.query)
+		s.Require().NoError(err, tc.query)
+		var types []arrow.DataType
+		if prep.ParameterSchema() != nil {
+			for _, f := range prep.ParameterSchema().Fields() {
+				s.True(f.Nullable, tc.query)
+				types = append(types, f.Type)
+			}
+		}
+		s.Equal(tc.types, types, tc.query)
+		isUpdate, told := prep.IsUpdate()
+		s.Equal(tc.isQuery, told, tc.query)
+		s.False(isUpdate, tc.query)
+		if tc.dataset == "" {
+			s.Nil(prep.DatasetSchema(), tc.query)
+		} else if s.NotNil(prep.DatasetSchema(), tc.query) {
+			s.Equal(tc.dataset, prep.DatasetSchema().Field(0).Type.String(), tc.query)
+		}
+		s.NoError(prep.Close(ctx))
+	}
+}
+
+// TestDescribedParametersRoundTrip binds values in the described types, as the
+// JDBC driver does.
+func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
+	ctx := context.Background()
+	s.exec("CREATE TABLE bound (i INTEGER, d DECIMAL(10,2), big DECIMAL(38,9))")
+	defer s.exec("DROP TABLE bound")
+
+	ins, err := s.client.Prepare(ctx, "INSERT INTO bound VALUES (?, ?, ?)")
+	s.Require().NoError(err)
+	defer func() { _ = ins.Close(ctx) }()
+	s.bindJSON(ins, ins.ParameterSchema(), `[
+		{"1": 1, "2": 1.51, "3": 124567900.123457},
+		{"1": 2, "2": 12345678.9, "3": 0.1},
+		{"1": null, "2": null, "3": null}]`)
+	n, err := ins.ExecuteUpdate(ctx)
+	s.Require().NoError(err)
+	s.EqualValues(3, n)
+
+	one := func(query, row string) string {
+		prep, err := s.client.Prepare(ctx, query)
+		s.Require().NoError(err)
+		defer func() { _ = prep.Close(ctx) }()
+		s.bindJSON(prep, prep.ParameterSchema(), row)
+		return s.queryPrepared(prep)
+	}
+	// DuckDB's own cast from DOUBLE would store 124567900.123456992.
+	s.Equal("124567900.123457000;0.100000000;(null)", one("SELECT big::VARCHAR FROM bound WHERE ?::INTEGER = 1", `[{"1": 1}]`))
+	s.Equal("1", one("SELECT i FROM bound WHERE big = ?", `[{"1": 124567900.123457}]`))
+	// More decimals than the column has must not be rounded to the column.
+	s.Equal("1", one("SELECT i FROM bound WHERE d > ? AND d < 2", `[{"1": 1.505}]`))
+	// Larger than the column's type is legal to compare with.
+	s.Equal("1;2", one("SELECT i FROM bound WHERE d < ? AND i < ?", `[{"1": 1e12, "2": 5000000000}]`))
+	s.Equal("INTEGER", one("SELECT typeof(coalesce(?, i)) FROM bound LIMIT 1", `[{"1": 7}]`))
+
+	s.bindJSON(ins, ins.ParameterSchema(), `[{"1": 5000000000, "2": 1, "3": 1}]`)
+	_, err = ins.ExecuteUpdate(ctx)
+	s.ErrorContains(err, "out of range")
+	s.bindJSON(ins, ins.ParameterSchema(), `[{"1": 5, "2": 1, "3": 12345678901234567.89}]`)
+	_, err = ins.ExecuteUpdate(ctx)
+	s.Equal(codes.InvalidArgument, status.Code(err))
+
+	// A client that chose its own types gets exactly what it sent.
+	own := arrow.NewSchema([]arrow.Field{
+		{Name: "1", Type: arrow.PrimitiveTypes.Int64}, {Name: "2", Type: arrow.PrimitiveTypes.Float64}, {Name: "3", Type: arrow.PrimitiveTypes.Float64},
+	}, nil)
+	s.bindJSON(ins, own, `[{"1": 9, "2": 1, "3": 12345678901234567.89}]`)
+	_, err = ins.ExecuteUpdate(ctx)
+	s.NoError(err)
+}

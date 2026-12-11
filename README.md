@@ -170,9 +170,20 @@ jdbc:arrow-flight-sql://localhost:31337/?token=my_token
 
 OIDC tokens and read-only tokens work the same way in both.
 
-Two limits over JDBC, with any login: the driver (20.0.0) ignores `commit()` and
-`rollback()`, so with autocommit off every statement still commits at once, and
-statements with `?` parameters fail, because the server does not describe them.
+Over JDBC, with any login, the driver (20.0.0) ignores `commit()` and
+`rollback()`, so with autocommit off every statement still commits at once.
+
+Prepared statements take `?` parameters. The driver accepts only the Java type
+that fits the parameter's SQL type, so some need a little help:
+
+| Parameter | Bind it with |
+|---|---|
+| Integers | any number; the driver drops the fraction of a `double` or `BigDecimal` |
+| `DECIMAL`, `HUGEINT` | any number of up to 15 digits. The server refuses a longer one that the driver may have rounded: write `CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))` and use `setString` |
+| `TIMESTAMP` | `setTimestamp`, cut to milliseconds; not `setDate` |
+| `TIMESTAMPTZ` | `setString` with an offset: `2024-07-01T12:00:00+02:00`. `setTimestamp` is refused, because the driver sends the local time without its zone |
+| `UUID`, `INTERVAL`, `ENUM`, lists and other nested types | `setString` |
+| A type the SQL does not tell, as in `SELECT ?` or `? IS NULL`, and every parameter after it | `setString`, or write `CAST(? AS INTEGER)` and use `setInt`. Cast to the type that the parameter is compared with: DuckDB doesn't know one that it has to cast twice |
 
 **Local users via Flight Handshake** (`AUTH_USERS`) — username/password, server mints a short-lived JWT on Handshake:
 
@@ -421,6 +432,7 @@ internal/
     server.go          FlightSQL server core, SqlInfo registration
     statements.go      Query execution, DML
     prepared.go        Prepared statements
+    parameters.go      Parameter types described to clients (JDBC)
     transactions.go    BEGIN/COMMIT/ROLLBACK
     readonly.go        Read-only plane routing and statement policy
     metadata.go        Catalog/schema/table/table-type endpoints

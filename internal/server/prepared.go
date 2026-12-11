@@ -133,6 +133,10 @@ func extractParams(rdr flight.MessageReader) ([][]any, error) {
 		rec := rdr.RecordBatch()
 		nrows := int(rec.NumRows())
 		ncols := int(rec.NumCols())
+		described := make([]string, ncols)
+		for c := range ncols {
+			described[c], _ = rec.Schema().Field(c).Metadata.GetValue(paramTypeKey)
+		}
 
 		for i := range nrows {
 			row := make([]any, ncols)
@@ -150,11 +154,24 @@ func extractParams(rdr flight.MessageReader) ([][]any, error) {
 				if err != nil {
 					return nil, err
 				}
+				if described[c] != "" {
+					if row[c], err = restoreParam(row[c], described[c]); err != nil {
+						return nil, err
+					}
+				}
 			}
 			params = append(params, row)
 		}
 	}
 	return params, rdr.Err()
+}
+
+// parameterError keeps a status that already says what the client did wrong.
+func parameterError(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Errorf(codes.Internal, "error extracting parameters: %s", err)
 }
 
 // CreatePreparedStatement validates a query and stores it for later execution.
@@ -194,6 +211,15 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 	}
 	defer release()
 
+	result := flightsql.ActionCreatePreparedStatementResult{Handle: handle}
+	paramSchema, probeArgs, isQuery := describeParams(ctx, ac, query)
+	result.ParameterSchema = paramSchema
+	if isQuery {
+		// Without this, a client takes a query whose schema probe fails for
+		// an update.
+		result.IsUpdate = new(bool)
+	}
+
 	// Wrapping in a subselect rather than appending " LIMIT 0" keeps the probe
 	// from executing the statement: a trailing line comment would swallow the
 	// suffix, and `UPDATE … RETURNING x LIMIT 0` is a valid statement that
@@ -203,9 +229,13 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 		// Skip the probe, not the statement: DoGet/DoPut classify the
 		// client's own SQL before executing it and refuse it there.
 		span.AddEvent("prepared.schema_unavailable")
-		return flightsql.ActionCreatePreparedStatementResult{Handle: handle}, nil
+		return result, nil
 	}
-	rdr, err := ac.Arrow.QueryContext(ctx, probe)
+	rdr, err := ac.Arrow.QueryContext(ctx, probe, probeArgs...)
+	if err != nil && paramSchema != nil {
+		// An empty text doesn't fit everywhere a parameter can be; NULL does.
+		rdr, err = ac.Arrow.QueryContext(ctx, probe, make([]any, len(probeArgs))...)
+	}
 	if err != nil {
 		// Return handle without schema if schema detection fails. This covers
 		// statements that aren't queries (DML, DDL, bare BEGIN/COMMIT) —
@@ -213,14 +243,12 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 		// where it works naturally. An event, not an error: this is the
 		// expected outcome for every prepared non-query statement.
 		span.AddEvent("prepared.schema_unavailable")
-		return flightsql.ActionCreatePreparedStatementResult{Handle: handle}, nil
+		return result, nil
 	}
 	defer rdr.Release()
 
-	return flightsql.ActionCreatePreparedStatementResult{
-		Handle:        handle,
-		DatasetSchema: rdr.Schema(),
-	}, nil
+	result.DatasetSchema = rdr.Schema()
+	return result, nil
 }
 
 // ClosePreparedStatement removes a prepared statement.
@@ -419,7 +447,7 @@ func (s *DuckFlightSQLServer) DoPutPreparedStatementQuery(
 	ps := val.(*preparedStatement)
 	params, err := extractParams(rdr)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "error extracting parameters: %s", err)
+		return nil, parameterError(err)
 	}
 
 	ps.setParams(params)
@@ -444,7 +472,7 @@ func (s *DuckFlightSQLServer) DoPutPreparedStatementUpdate(
 	// Extract params from the reader (DoPut sends them inline).
 	args, err := extractParams(rdr)
 	if err != nil {
-		return 0, status.Errorf(codes.Internal, "error extracting parameters: %s", err)
+		return 0, parameterError(err)
 	}
 	// Merge: prefer inline params, fall back to previously stored params.
 	if len(args) == 0 {

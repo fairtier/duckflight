@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -582,6 +583,47 @@ func (s *IcebergSuite) TestIceberg_MultiStatementRunsOnce() {
 			s.Equal(tc.want, count())
 		})
 	}
+}
+
+// TestIceberg_DescribedParameters: DuckDB resolves parameter types against a
+// table in the catalog as it does against one of its own.
+func (s *IcebergSuite) TestIceberg_DescribedParameters() {
+	ctx := context.Background()
+	_, err := s.client.ExecuteUpdate(ctx,
+		"CREATE TABLE test_params (id INTEGER, name VARCHAR, amount DECIMAL(38,9), day DATE, ts TIMESTAMP)")
+	s.Require().NoError(err)
+
+	run := func(query, rows string, exec func(*flightsql.PreparedStatement)) {
+		prep, err := s.client.Prepare(ctx, query)
+		s.Require().NoError(err)
+		defer func() { _ = prep.Close(ctx) }()
+		s.Require().NotNil(prep.ParameterSchema(), query)
+		rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, prep.ParameterSchema(), strings.NewReader(rows))
+		s.Require().NoError(err)
+		defer rec.Release()
+		prep.SetParameters(rec)
+		exec(prep)
+	}
+	run("INSERT INTO test_params VALUES (?, ?, ?, ?, ?)", `[
+		{"1": 1, "2": "alice", "3": 124567900.123457, "4": "2024-02-29", "5": "2024-02-29 01:02:03.004"},
+		{"1": 2, "2": null, "3": null, "4": null, "5": null}]`,
+		func(prep *flightsql.PreparedStatement) {
+			n, err := prep.ExecuteUpdate(ctx)
+			s.Require().NoError(err)
+			s.EqualValues(2, n)
+		})
+	run("SELECT amount::VARCHAR || ' ' || ts::VARCHAR FROM test_params WHERE id < ? AND amount = ? AND day = ?",
+		`[{"1": 5000000000, "2": 124567900.123457, "3": "2024-02-29"}]`,
+		func(prep *flightsql.PreparedStatement) {
+			info, err := prep.Execute(ctx)
+			s.Require().NoError(err)
+			rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+			s.Require().NoError(err)
+			defer rdr.Release()
+			s.Require().True(rdr.Next())
+			s.EqualValues(1, rdr.RecordBatch().NumRows())
+			s.Equal("124567900.123457000 2024-02-29 01:02:03.004", rdr.RecordBatch().Column(0).ValueStr(0))
+		})
 }
 
 // ---------------------------------------------------------------------------
