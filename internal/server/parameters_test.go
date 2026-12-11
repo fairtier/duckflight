@@ -9,9 +9,21 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
+
+// jdbcClient connects the way the Arrow JDBC driver introduces itself.
+func (s *DuckFlightSQLSuite) jdbcClient() *flightsql.Client {
+	client, err := flightsql.NewClient(s.server.Addr().String(), nil, nil,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUserAgent("JDBC Flight SQL Driver 20.0.0"))
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = client.Close() })
+	return client
+}
 
 // bindJSON binds rows to a prepared statement in the types of schema.
 func (s *DuckFlightSQLSuite) bindJSON(prep *flightsql.PreparedStatement, schema *arrow.Schema, rows string) {
@@ -46,6 +58,7 @@ func (s *DuckFlightSQLSuite) queryPrepared(prep *flightsql.PreparedStatement) st
 
 func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 	ctx := context.Background()
+	jdbc := s.jdbcClient()
 	s.exec(`CREATE TABLE described (i INTEGER, ub UBIGINT, h HUGEINT, d DECIMAL(10,2), f FLOAT, v VARCHAR,
 		dt DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMPTZ, bo BOOLEAN, bl BLOB, u UUID, l INTEGER[])`)
 	defer s.exec("DROP TABLE described")
@@ -74,7 +87,7 @@ func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 		{query: "SELECT '?'", dataset: "utf8"},
 		{query: "SELECT 1; SELECT ?"},
 	} {
-		prep, err := s.client.Prepare(ctx, tc.query)
+		prep, err := jdbc.Prepare(ctx, tc.query)
 		s.Require().NoError(err, tc.query)
 		var types []arrow.DataType
 		if prep.ParameterSchema() != nil {
@@ -93,6 +106,15 @@ func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 			s.Equal(tc.dataset, prep.DatasetSchema().Field(0).Type.String(), tc.query)
 		}
 		s.NoError(prep.Close(ctx))
+
+		// Every other client gets what it got before parameters were described.
+		prep, err = s.client.Prepare(ctx, tc.query)
+		s.Require().NoError(err, tc.query)
+		s.Nil(prep.ParameterSchema(), tc.query)
+		_, told = prep.IsUpdate()
+		s.False(told, tc.query)
+		s.Equal(tc.types == nil && tc.dataset != "", prep.DatasetSchema() != nil, tc.query)
+		s.NoError(prep.Close(ctx))
 	}
 }
 
@@ -100,10 +122,11 @@ func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 // JDBC driver does.
 func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
 	ctx := context.Background()
+	jdbc := s.jdbcClient()
 	s.exec("CREATE TABLE bound (i INTEGER, d DECIMAL(10,2), big DECIMAL(38,9))")
 	defer s.exec("DROP TABLE bound")
 
-	ins, err := s.client.Prepare(ctx, "INSERT INTO bound VALUES (?, ?, ?)")
+	ins, err := jdbc.Prepare(ctx, "INSERT INTO bound VALUES (?, ?, ?)")
 	s.Require().NoError(err)
 	defer func() { _ = ins.Close(ctx) }()
 	s.bindJSON(ins, ins.ParameterSchema(), `[
@@ -115,7 +138,7 @@ func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
 	s.EqualValues(3, n)
 
 	one := func(query, row string) string {
-		prep, err := s.client.Prepare(ctx, query)
+		prep, err := jdbc.Prepare(ctx, query)
 		s.Require().NoError(err)
 		defer func() { _ = prep.Close(ctx) }()
 		s.bindJSON(prep, prep.ParameterSchema(), row)

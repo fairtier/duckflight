@@ -589,12 +589,17 @@ func (s *IcebergSuite) TestIceberg_MultiStatementRunsOnce() {
 // table in the catalog as it does against one of its own.
 func (s *IcebergSuite) TestIceberg_DescribedParameters() {
 	ctx := context.Background()
-	_, err := s.client.ExecuteUpdate(ctx,
+	jdbc, err := flightsql.NewClient(s.server.Addr().String(), nil, nil,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUserAgent("JDBC Flight SQL Driver 20.0.0"))
+	s.Require().NoError(err)
+	defer func() { _ = jdbc.Close() }()
+	_, err = s.client.ExecuteUpdate(ctx,
 		"CREATE TABLE test_params (id INTEGER, name VARCHAR, amount DECIMAL(38,9), day DATE, ts TIMESTAMP)")
 	s.Require().NoError(err)
 
 	run := func(query, rows string, exec func(*flightsql.PreparedStatement)) {
-		prep, err := s.client.Prepare(ctx, query)
+		prep, err := jdbc.Prepare(ctx, query)
 		s.Require().NoError(err)
 		defer func() { _ = prep.Close(ctx) }()
 		s.Require().NotNil(prep.ParameterSchema(), query)
@@ -617,7 +622,7 @@ func (s *IcebergSuite) TestIceberg_DescribedParameters() {
 		func(prep *flightsql.PreparedStatement) {
 			info, err := prep.Execute(ctx)
 			s.Require().NoError(err)
-			rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+			rdr, err := jdbc.DoGet(ctx, info.Endpoint[0].Ticket)
 			s.Require().NoError(err)
 			defer rdr.Release()
 			s.Require().True(rdr.Next())

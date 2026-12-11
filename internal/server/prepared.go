@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
+	duckdb "github.com/duckdb/duckdb-go/v2"
 	"github.com/fairtier/duckflight/internal/engine"
 	"github.com/fairtier/duckflight/internal/otelutil"
 	"go.opentelemetry.io/otel/attribute"
@@ -166,6 +168,18 @@ func extractParams(rdr flight.MessageReader) ([][]any, error) {
 	return params, rdr.Err()
 }
 
+// errorClass returns the first words of a DuckDB error ("Binder Error"). The
+// rest quotes the SQL, which belongs in logs and traces only as [queryAttrs]
+// allows.
+func errorClass(err error) string {
+	var duckErr *duckdb.Error
+	if errors.As(err, &duckErr) {
+		class, _, _ := strings.Cut(duckErr.Msg, ":")
+		return class
+	}
+	return err.Error()
+}
+
 // parameterError keeps a status that already says what the client did wrong.
 func parameterError(err error) error {
 	if _, ok := status.FromError(err); ok {
@@ -212,12 +226,20 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 	defer release()
 
 	result := flightsql.ActionCreatePreparedStatementResult{Handle: handle}
-	paramSchema, probeArgs, isQuery := describeParams(ctx, ac, query)
-	result.ParameterSchema = paramSchema
-	if isQuery {
-		// Without this, a client takes a query whose schema probe fails for
-		// an update.
-		result.IsUpdate = new(bool)
+	var probeArgs []any
+	if isJDBCDriver(ctx) {
+		schema, args, isQuery, err := describeParams(ctx, ac, query)
+		if err != nil {
+			// The statement is kept, and the client learns why when it executes it.
+			span.AddEvent("prepared.parameters_unavailable",
+				trace.WithAttributes(attribute.String("error.type", errorClass(err))))
+		}
+		result.ParameterSchema, probeArgs = schema, args
+		if isQuery {
+			// Without this, the driver takes a query whose schema probe fails
+			// for an update.
+			result.IsUpdate = new(bool)
+		}
 	}
 
 	// Wrapping in a subselect rather than appending " LIMIT 0" keeps the probe
@@ -232,7 +254,7 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 		return result, nil
 	}
 	rdr, err := ac.Arrow.QueryContext(ctx, probe, probeArgs...)
-	if err != nil && paramSchema != nil {
+	if err != nil && len(probeArgs) > 0 {
 		// An empty text doesn't fit everywhere a parameter can be; NULL does.
 		rdr, err = ac.Arrow.QueryContext(ctx, probe, make([]any, len(probeArgs))...)
 	}

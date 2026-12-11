@@ -15,8 +15,9 @@ import (
 // Param is a parameter of a statement, as DuckDB resolved it.
 type Param struct {
 	Name string // "1", "2", … for ?, the identifier for $name
-	// Type is TYPE_INVALID when the SQL does not determine it (SELECT ?).
-	// DuckDB stops at the first such parameter, so those after it are
+	// Type is TYPE_INVALID when the SQL does not determine it: SELECT ?, or a
+	// parameter that DuckDB casts to two types, as CAST(? AS BIGINT) compared
+	// with a DECIMAL. Others after it in the same clause are then often
 	// TYPE_INVALID too, whatever they are compared with.
 	Type duckdb.Type
 	// Width and Scale are set for TYPE_DECIMAL only.

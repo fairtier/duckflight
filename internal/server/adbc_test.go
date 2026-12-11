@@ -848,3 +848,50 @@ func (s *ADBCSuite) checkTable(tableName string) bool {
 func TestADBCSuite(t *testing.T) {
 	suite.Run(t, new(ADBCSuite))
 }
+
+// TestDatabaseSQLParameters: as soon as a server describes parameters, Go's
+// database/sql over ADBC refuses every value that is not of exactly the
+// described type. DuckFlight must not describe them to it.
+func (s *ADBCSuite) TestDatabaseSQLParameters() {
+	ctx := context.Background()
+	exec := func(query string, args ...any) {
+		_, err := s.db.ExecContext(ctx, query, args...)
+		s.NoError(err, query)
+	}
+	exec("CREATE TABLE gosql (id INTEGER, name VARCHAR, price DECIMAL(10,2), day DATE, ts TIMESTAMP, ub UBIGINT, f FLOAT)")
+	defer exec("DROP TABLE gosql")
+	exec("INSERT INTO gosql VALUES (?, ?, ?, ?, ?, ?, ?)", 1, "one", "12.50", "2024-02-29", "2024-02-29 01:02:03.004005", 7, 0.5)
+	exec("INSERT INTO gosql VALUES (?, ?, ?, ?, ?, ?, ?)", int64(2), "two", 2.5, "2024-03-01", "2024-03-01 00:00:00", uint64(1<<62), float32(1.5))
+
+	// The driver sends values only with a statement that was prepared first.
+	for _, tc := range []struct {
+		where string
+		args  []any
+		want  int
+	}{
+		{"id = ?", []any{1}, 1},
+		{"id = ?", []any{int32(2)}, 2},
+		{"name = ?", []any{"two"}, 2},
+		{"price = ?", []any{"12.50"}, 1},
+		{"price < ?", []any{12.49}, 2},
+		{"day = ?", []any{"2024-02-29"}, 1},
+		{"ts = ?", []any{"2024-02-29 01:02:03.004005"}, 1},
+		{"ub = ?", []any{uint64(1 << 62)}, 2},
+		{"f = ?", []any{0.5}, 1},
+		{"(? IS NULL OR id = ?)", []any{2, 2}, 2},
+		{"id > 0 ORDER BY id LIMIT ?", []any{1}, 1},
+		{"id > 0 ORDER BY id LIMIT ? OFFSET ?", []any{1, 1}, 2},
+	} {
+		stmt, err := s.db.PrepareContext(ctx, "SELECT id FROM gosql WHERE "+tc.where)
+		s.Require().NoError(err, tc.where)
+		var got int
+		s.NoError(stmt.QueryRowContext(ctx, tc.args...).Scan(&got), tc.where)
+		s.Equal(tc.want, got, tc.where)
+		s.NoError(stmt.Close())
+	}
+	exec("UPDATE gosql SET price = ? WHERE id = ?", "3.25", 1)
+	exec("DELETE FROM gosql WHERE price = ?", "3.25")
+	var n int
+	s.NoError(s.db.QueryRowContext(ctx, "SELECT count(*) FROM gosql").Scan(&n))
+	s.Equal(1, n)
+}

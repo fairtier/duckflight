@@ -13,6 +13,7 @@ import (
 	duckdb "github.com/duckdb/duckdb-go/v2"
 	"github.com/fairtier/duckflight/internal/engine"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -37,6 +38,21 @@ import (
 // Clients that send their own types (ADBC) are not affected: a value is
 // converted back only when its field carries paramTypeKey, which means that the
 // client built its batch from our description.
+//
+// Other clients are not told anything. Go's database/sql over ADBC would insist
+// on exactly the described Go type, where it otherwise sends what it is given.
+
+// jdbcUserAgent starts the gRPC user agent of the Arrow Flight SQL JDBC driver
+// since 19.0.0. Older drivers, and drivers behind a proxy that replaces the
+// header, are not recognized; they get no description, as any other client.
+const jdbcUserAgent = "JDBC Flight SQL Driver"
+
+// isJDBCDriver reports whether the request comes from the Arrow JDBC driver.
+func isJDBCDriver(ctx context.Context) bool {
+	md, _ := metadata.FromIncomingContext(ctx)
+	agent := md.Get("user-agent")
+	return len(agent) > 0 && strings.HasPrefix(agent[0], jdbcUserAgent)
+}
 
 // paramTypeKey is the field metadata that names the DuckDB type of a described
 // parameter.
@@ -46,17 +62,16 @@ const paramTypeKey = "duckflight.parameter_type"
 const maxFloatInt = 1 << 53
 
 // describeParams returns the Flight SQL parameter schema of query and the
-// values to bind for its schema probe. Both are nil when there is nothing to
-// describe: no parameters, or SQL that DuckDB cannot prepare.
-func describeParams(ctx context.Context, ac *engine.ArrowConn, query string) (schema *arrow.Schema, probe []any, isQuery bool) {
+// values to bind for its schema probe. Both are nil when it has no parameters.
+func describeParams(ctx context.Context, ac *engine.ArrowConn, query string) (schema *arrow.Schema, probe []any, isQuery bool, err error) {
 	// Every parameter syntax has one of these, so other statements don't pay
 	// for another prepare.
 	if !strings.ContainsAny(query, "?$") {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	params, stmtType, err := ac.DescribeParams(ctx, query)
 	if err != nil || len(params) == 0 {
-		return nil, nil, false
+		return nil, nil, false, err
 	}
 
 	fields := make([]arrow.Field, len(params))
@@ -72,7 +87,7 @@ func describeParams(ctx context.Context, ac *engine.ArrowConn, query string) (sc
 		}
 	}
 	isQuery = stmtType == duckdb.STATEMENT_TYPE_SELECT || stmtType == duckdb.STATEMENT_TYPE_EXPLAIN
-	return arrow.NewSchema(fields, nil), probe, isQuery
+	return arrow.NewSchema(fields, nil), probe, isQuery, nil
 }
 
 // paramArrowType returns the Arrow type that describes p and, for a type that
