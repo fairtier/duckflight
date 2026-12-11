@@ -70,5 +70,6 @@ jobs:
         # Boots DuckFlight in-process and runs a pytest container against it.
         # Exercises both raw adbc_driver_flightsql and the gizmosql SQLAlchemy
         # dialect — catches the kind of client-side bugs (rollback handling,
-        # SqlInfo corruption) that Go-only tests miss.
+        # SqlInfo corruption) that Go-only tests miss. Also runs the Arrow JDBC
+        # driver in a Java container.
         run: go test -tags="duckdb_arrow sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...

@@ -170,9 +170,10 @@ jdbc:arrow-flight-sql://localhost:31337/?token=my_token
 
 OIDC tokens and read-only tokens work the same way in both.
 
-Two limits over JDBC, with any login: the driver (20.0.0) ignores `commit()` and
-`rollback()`, so with autocommit off every statement still commits at once, and
-statements with `?` parameters fail, because the server does not describe them.
+Over JDBC, with any login, the driver (20.0.0) ignores `commit()` and
+`rollback()`, so with autocommit off every statement still commits at once.
+
+For `?` parameters, see [Parameters over JDBC](#parameters-over-jdbc).
 
 **Local users via Flight Handshake** (`AUTH_USERS`) — username/password, server mints a short-lived JWT on Handshake:
 
@@ -249,6 +250,86 @@ databow --driver flightsql --uri grpc+tls://duckflight.example.com:443 \
   --option "adbc.flight.sql.oauth.client_secret=…" \
   --query "SELECT 1"
 ```
+
+## Parameters over JDBC
+
+Prepared statements take `?` parameters with the Arrow Flight SQL JDBC driver
+19.0.0 or newer. What its error messages mean:
+
+| Message | Fix |
+|---|---|
+| `parameter ordinal 1 out of range` | Update the driver to 19.0.0 or newer. DuckFlight recognizes it by its user agent, so a proxy that replaces that has the same effect |
+| `Binding value of type INTEGER is not yet supported for expected Arrow type Decimal(10, 2, 128)`, also with `LONG`, `DOUBLE` or `STRING` | Use a [form for decimals](#decimals) |
+| `BigDecimal scale must equal that in the Arrow vector: 1 != 2` | `setBigDecimal(1, x.setScale(2))`. If that throws because it would round, use the text form for [decimals](#decimals) |
+| `BigDecimal precision cannot be greater than that in the Arrow vector: 11 > 10` | The number has more digits than the column can hold. To compare with it, use the text form for [decimals](#decimals) |
+| `Binding value of type NUMBER is not yet supported for expected Arrow type Utf8`, also with `INTEGER`, `LONG` or `DOUBLE` | DuckDB can't tell the parameter's type. Next to a `DECIMAL`, use a [form for decimals](#decimals); elsewhere `setString`, or a cast as in the last row below |
+
+The driver accepts only the Java type that fits the parameter's SQL type:
+
+| Parameter | Bind it with |
+|---|---|
+| Integers | any number without a fraction |
+| `DECIMAL` | `setBigDecimal` with exactly the scale of the column; for anything else, see [Decimals](#decimals) |
+| `FLOAT`, `DOUBLE` | any number |
+| `TIMESTAMP` | `setTimestamp`; not `setDate` |
+| `TIMESTAMPTZ` | `setString` with an offset: `2024-07-01T12:00:00+02:00`. `setTimestamp` is refused, because the driver sends the local time without its zone |
+| `UUID`, `INTERVAL`, `ENUM`, lists and other nested types | `setString` |
+| Calculations such as `balance + ?` | a cast to the column's type; for a `DECIMAL`, a [form for decimals](#decimals) |
+| A type that the SQL doesn't tell, as in `SELECT ?` or `? IS NULL`, and often the parameters after it in the same condition | `setString`, or write `CAST(? AS INTEGER)` and use `setInt`. Cast to exactly the type that the parameter is compared with |
+
+Use one connection per thread. In the driver, two threads that share one can get
+each other's rows.
+
+### Decimals
+
+Where the Java code can't call `setBigDecimal` with the column's scale, put one
+of these in the SQL instead of the `?`:
+
+| Form | Bind it with |
+|---|---|
+| Whole numbers: `(CAST(? AS BIGINT) + 0)` | `setInt`, `setLong` |
+| Text: `CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))`, where `DECIMAL(38,9)` is **your column's type**, or one with more decimals | `setString(1, x.toPlainString())` for a `BigDecimal`, `setString(1, BigDecimal.valueOf(x).toPlainString())` for a `double` |
+
+```sql
+SELECT * FROM orders WHERE price > (CAST(? AS BIGINT) + 0);
+UPDATE orders SET price = COALESCE(price, (CAST(? AS BIGINT) + 0));
+```
+
+Some shorter ways fail, or give a wrong result without an error:
+
+- **`CAST(? AS BIGINT)` without the `+ 0`:** DuckDB casts it twice, can't tell its
+  type, and `setInt` is refused.
+- **A cast to fewer decimals than the column has:** `COALESCE(amount, CAST(… AS
+  DECIMAL(38,9)))` cuts a `DECIMAL(38,18)` column to 9 decimals.
+- **`setString` without the cast:** in `(? IS NULL OR price = ?)`, DuckDB rounds the
+  text to the column's type first, so `12.501` finds 12.50. If the value can have
+  more decimals than the column, cast to a type that has them too. In
+  `balance + ?`, DuckDB computes in `DOUBLE`.
+- **`toString()` instead of `toPlainString()`:** it can write `6E-13`, which DuckDB
+  turns into 0.000000001 instead of 0.
+- **`CAST(? AS DOUBLE)`:** a `DOUBLE` holds about 15 digits and turns the whole
+  expression into `DOUBLE`. A comparison can match other long decimals, and an
+  `UPDATE` with `COALESCE(amount, CAST(? AS DOUBLE))` changes `amount` itself.
+
+With a type that has no room for more digits, such as a full `DECIMAL(38,0)` or a
+`DECIMAL(38,38)`, some forms fail, always with an error. A division with `/` always
+gives a `DOUBLE` in DuckDB.
+
+### Values the driver changes before they reach the server
+
+DuckFlight can't see any of these, so it can't refuse them:
+
+| In Java | What arrives | Safe form |
+|---|---|---|
+| A fraction on an integer parameter: `setDouble(1, 1.7)` | `1` | `CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))` and `setString` |
+| `NaN` on an integer parameter | `0` | check `Double.isNaN(x)` first |
+| A whole number that doesn't fit a Java `long`, on an integer parameter: `setBigDecimal` with 2<sup>64</sup> + 5 on a `HUGEINT` | `5` | `CAST(CAST(? AS VARCHAR) AS HUGEINT)` and `setString` |
+| `setObject(1, 7, Types.INTEGER, 0)`, the one with a scale, for any type; also a parameter that was never set | `NULL` | `setObject(1, 7, Types.INTEGER)` or `setObject(1, 7)` |
+| Anything below a millisecond in `setTimestamp` | cut off | `CAST(CAST(? AS VARCHAR) AS TIMESTAMP)` and `setString` |
+
+A `UBIGINT` parameter refuses negative numbers, and with them the numbers from
+2<sup>63</sup> on, which the driver sends as negative ones. For those, write
+`CAST(CAST(? AS VARCHAR) AS UBIGINT)` and use `setString`.
 
 ## Read-only sessions
 
@@ -421,6 +502,7 @@ internal/
     server.go          FlightSQL server core, SqlInfo registration
     statements.go      Query execution, DML
     prepared.go        Prepared statements
+    parameters.go      Parameter types described to clients (JDBC)
     transactions.go    BEGIN/COMMIT/ROLLBACK
     readonly.go        Read-only plane routing and statement policy
     metadata.go        Catalog/schema/table/table-type endpoints
