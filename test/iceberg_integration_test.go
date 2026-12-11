@@ -610,7 +610,7 @@ func (s *IcebergSuite) TestIceberg_DescribedParameters() {
 		exec(prep)
 	}
 	run("INSERT INTO test_params VALUES (?, ?, ?, ?, ?)", `[
-		{"1": 1, "2": "alice", "3": 124567900.123457, "4": "2024-02-29", "5": "2024-02-29 01:02:03.004"},
+		{"1": 1, "2": "alice", "3": "124567900.123457001", "4": "2024-02-29", "5": "2024-02-29 01:02:03.004"},
 		{"1": 2, "2": null, "3": null, "4": null, "5": null}]`,
 		func(prep *flightsql.PreparedStatement) {
 			n, err := prep.ExecuteUpdate(ctx)
@@ -618,7 +618,7 @@ func (s *IcebergSuite) TestIceberg_DescribedParameters() {
 			s.EqualValues(2, n)
 		})
 	run("SELECT amount::VARCHAR || ' ' || ts::VARCHAR FROM test_params WHERE id < ? AND amount = ? AND day = ?",
-		`[{"1": 5000000000, "2": 124567900.123457, "3": "2024-02-29"}]`,
+		`[{"1": 5000000000, "2": "124567900.123457001", "3": "2024-02-29"}]`,
 		func(prep *flightsql.PreparedStatement) {
 			info, err := prep.Execute(ctx)
 			s.Require().NoError(err)
@@ -627,7 +627,7 @@ func (s *IcebergSuite) TestIceberg_DescribedParameters() {
 			defer rdr.Release()
 			s.Require().True(rdr.Next())
 			s.EqualValues(1, rdr.RecordBatch().NumRows())
-			s.Equal("124567900.123457000 2024-02-29 01:02:03.004", rdr.RecordBatch().Column(0).ValueStr(0))
+			s.Equal("124567900.123457001 2024-02-29 01:02:03.004", rdr.RecordBatch().Column(0).ValueStr(0))
 		})
 }
 

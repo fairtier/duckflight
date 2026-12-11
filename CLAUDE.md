@@ -197,19 +197,30 @@ The schema probe wraps the query in `SELECT * FROM (…) LIMIT 0` rather than
 appending `LIMIT 0`, which would land inside a trailing line comment and
 execute the statement at prepare time.
 
-**Parameters are described for the JDBC driver, not as DuckDB types.** The
-driver has exactly the parameters the server describes, and converts each value
-to the described Arrow type without checking that it fits. `paramArrowType`
+**Parameters are described only to the JDBC driver, and not as DuckDB types.**
+The driver has exactly the parameters the server describes, and converts each
+value to the described Arrow type without checking that it fits. `paramArrowType`
 ([internal/server/parameters.go](internal/server/parameters.go)) therefore
-describes the type that the driver fills in correctly: integers as int64 (it
-cuts a long to 32 bits), DECIMAL as float64 (for a decimal it wants a
-`BigDecimal` of exactly that scale), timestamps in milliseconds (it ignores the
-unit), TIMESTAMPTZ as text (it drops the zone), and text where DuckDB doesn't
-know. The described field carries its DuckDB type in the metadata, the client
-sends that back with its batch, and only then does `restoreParam` convert the
-value: a client that picks its own types (ADBC) gets exactly what it sent.
-DuckDB reports every parameter after the first unknown one as unknown.
-`describeParams` costs one more prepare, only for SQL with a `?` or `$` in it.
+describes a type that the driver fills in without changing the value: integers
+as int64 (it cuts a long to 32 bits), DECIMAL as a decimal of the same scale,
+timestamps in milliseconds (it ignores the unit), TIMESTAMPTZ as text (it drops
+the zone), and text where DuckDB doesn't know. Never describe a DECIMAL or
+HUGEINT as a double, although only that takes every Java number: the driver
+rounds there, the server can't see it, and DuckDB then computes the whole
+expression in DOUBLE, the column included. HUGEINT is not a DECIMAL(38,0)
+because that takes no `setLong`.
+
+Other clients must get no description, no `is_update` and no result schema that
+they didn't get before: Go's `database/sql` over ADBC refuses any value that is
+not of exactly the described type (`TestDatabaseSQLParameters`). `isJDBCDriver`
+goes by the user agent, which the driver sends since 19.0.0; without it, a client
+is treated as any other. A described field can carry its DuckDB type in the
+metadata, the driver sends that back with the values, and only then does
+`restoreParam` convert them. `describeParams` costs one more prepare, only for
+SQL with a `?` or `$` in it.
+
+The README prints SQL forms and driver messages for decimals.
+`JdbcParameters.java` runs every one of them, so change both together.
 
 **Metadata queries.** Use `information_schema` and `duckdb_constraints()`, and
 route through `acquireConn` like every other statement so a session's temp

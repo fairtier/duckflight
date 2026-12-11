@@ -1,4 +1,5 @@
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.Date;
 import java.sql.DriverManager;
@@ -10,6 +11,7 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.Properties;
+import java.util.Random;
 
 /**
  * Prepared statements with ? parameters through the Arrow Flight SQL JDBC driver.
@@ -54,11 +56,15 @@ public class JdbcParameters {
     check("SELECT again with other values", JdbcParameters::selectAgain);
     check("SELECT by every type", JdbcParameters::selectByEveryType);
     check("numbers that don't match the column's type", JdbcParameters::otherNumbers);
+    check("long decimals next to a parameter", JdbcParameters::longDecimals);
+    check("random long decimals", JdbcParameters::randomDecimals);
     check("UPDATE", JdbcParameters::update);
     check("DELETE", JdbcParameters::delete);
     check("parameters of unknown type", JdbcParameters::unknownTypes);
-    check("documented workarounds", JdbcParameters::documentedWorkarounds);
-    check("values that would be changed are refused", JdbcParameters::refused);
+    check("documented forms for decimals", JdbcParameters::decimalForms);
+    check("documented forms for other types", JdbcParameters::otherForms);
+    check("values that the driver changes", JdbcParameters::changedByDriver);
+    check("what is refused", JdbcParameters::refused);
 
     connection.close();
     if (failures > 0) {
@@ -76,8 +82,8 @@ public class JdbcParameters {
               p.setInt(1, 1);
               p.setLong(2, 1L << 60);
               p.setString(3, "it's český?");
-              p.setBigDecimal(4, new BigDecimal("12.5"));
-              p.setBigDecimal(5, new BigDecimal("124567900.123457"));
+              p.setBigDecimal(4, new BigDecimal("12.50"));
+              p.setBigDecimal(5, new BigDecimal("124567900.123457001"));
               p.setDouble(6, 1.25);
               p.setDate(7, Date.valueOf("2024-02-29"));
               p.setTimestamp(8, Timestamp.valueOf("2024-07-01 12:34:56.789"));
@@ -90,7 +96,7 @@ public class JdbcParameters {
             }));
     // Compared as text, so that nothing the driver does on the way back can hide a difference.
     equal(
-        "1|1152921504606846976|it's český?|12.50|124567900.123457000|1.25|2024-02-29"
+        "1|1152921504606846976|it's český?|12.50|124567900.123457001|1.25|2024-02-29"
             + "|2024-07-01 12:34:56.789|1719830096789|01:02:03|true|00FF"
             + "|00000000-0000-0000-0000-000000000001|99",
         execute(
@@ -159,10 +165,12 @@ public class JdbcParameters {
     String where = "SELECT id FROM jdbc_params WHERE ";
     equal("1", execute(where + "big = ?", p -> p.setLong(1, 1L << 60)));
     equal("1", execute(where + "name LIKE ?", p -> p.setString(1, "%český_")));
-    equal("1", execute(where + "price = ?", p -> p.setBigDecimal(1, new BigDecimal("12.500"))));
+    equal("1", execute(where + "price = ?", p -> p.setBigDecimal(1, new BigDecimal("12.50"))));
     equal(
         "1",
-        execute(where + "amount = ?", p -> p.setBigDecimal(1, new BigDecimal("124567900.123457"))));
+        execute(
+            where + "amount = ?",
+            p -> p.setBigDecimal(1, new BigDecimal("124567900.123457001"))));
     equal("1", execute(where + "day = ?", p -> p.setDate(1, Date.valueOf("2024-02-29"))));
     equal(
         "1",
@@ -181,16 +189,109 @@ public class JdbcParameters {
   }
 
   private static void otherNumbers() throws SQLException {
-    String price = "SELECT id FROM jdbc_params WHERE price > ?";
-    equal("1", execute(price, p -> p.setInt(1, 12)));
-    equal("1", execute(price, p -> p.setDouble(1, 12.499)));
-    equal("", execute(price, p -> p.setBigDecimal(1, new BigDecimal("12.501"))));
-    equal("", execute(price, p -> p.setLong(1, 1L << 50)));
     equal("1", execute("SELECT id FROM jdbc_params WHERE total = ?", p -> p.setLong(1, 99)));
+    equal("1", execute("SELECT id FROM jdbc_params WHERE ratio > ?", p -> p.setInt(1, 1)));
     // Too large for the INTEGER column: it must not be cut to 32 bits.
     equal(
         "7",
         execute("SELECT count(*) FROM jdbc_params WHERE id < ?", p -> p.setLong(1, 5_000_000_000L)));
+  }
+
+  /**
+   * DuckDB computes a whole expression as DOUBLE if one value in it is a DOUBLE. These two rows
+   * differ only beyond what a DOUBLE holds, so any such expression changes or mixes them up.
+   */
+  private static void longDecimals() throws SQLException {
+    String rows = "124567900.123457001|9007199254740993;124567900.123456992|9007199254740992";
+    Binder zero = p -> p.setBigDecimal(1, new BigDecimal("0.000000000"));
+    for (String expression :
+        new String[] {
+          "COALESCE(%s, ?)",
+          "CASE WHEN h > 0 THEN %s ELSE ? END",
+          "IF(h > 0, %s, ?)",
+          "GREATEST(%s, ?)"
+        }) {
+      resetLong();
+      equal("2", execute("UPDATE jdbc_long SET d = " + String.format(expression, "d"), zero));
+      equal(
+          "2",
+          execute(
+              "UPDATE jdbc_long SET h = " + String.format(expression, "h"), p -> p.setInt(1, 0)));
+      equal(rows, execute("SELECT d::VARCHAR, h::VARCHAR FROM jdbc_long ORDER BY h DESC", p -> {}));
+    }
+    equal(
+        "249135800.246913993",
+        execute("SELECT SUM(COALESCE(d, ?))::VARCHAR FROM jdbc_long", zero));
+    equal(
+        "18014398509481985",
+        execute("SELECT SUM(COALESCE(h, ?))::VARCHAR FROM jdbc_long", p -> p.setInt(1, 0)));
+    BigDecimal first = new BigDecimal("124567900.123457001");
+    for (String condition : new String[] {"d BETWEEN ? AND ?", "d IN (?, ?)"}) {
+      equal(
+          "9007199254740993",
+          execute(
+              "SELECT h::VARCHAR FROM jdbc_long WHERE " + condition,
+              p -> {
+                p.setBigDecimal(1, first);
+                p.setBigDecimal(2, first);
+              }));
+    }
+  }
+
+  /** Fills jdbc_long with two rows that are the same as DOUBLE. */
+  private static void resetLong() throws SQLException {
+    execute("CREATE OR REPLACE TABLE jdbc_long (d DECIMAL(38,9), h HUGEINT)", p -> {});
+    execute(
+        "INSERT INTO jdbc_long VALUES (124567900.123457001, 9007199254740993),"
+            + " (124567900.123456992, 9007199254740992)",
+        p -> {});
+  }
+
+  private static void randomDecimals() throws SQLException {
+    execute("CREATE OR REPLACE TABLE jdbc_random (i INTEGER, d DECIMAL(38,9))", p -> {});
+    Random random = new Random(74);
+    BigDecimal[] values = new BigDecimal[500];
+    try (PreparedStatement insert =
+        connection.prepareStatement("INSERT INTO jdbc_random VALUES (?, ?)")) {
+      for (int i = 0; i < values.length; i++) {
+        int digits = 16 + random.nextInt(6);
+        StringBuilder number = new StringBuilder().append(1 + random.nextInt(9));
+        while (number.length() < digits) {
+          number.append(random.nextInt(10));
+        }
+        values[i] = new BigDecimal(new BigInteger(number.toString()), 9);
+        insert.setInt(1, i);
+        insert.setBigDecimal(2, values[i]);
+        insert.executeUpdate();
+      }
+    }
+    // Every other value is looked up with the form for text.
+    try (PreparedStatement decimal =
+            connection.prepareStatement("SELECT i, d::VARCHAR FROM jdbc_random WHERE d = ?");
+        PreparedStatement text =
+            connection.prepareStatement(
+                "SELECT i, d::VARCHAR FROM jdbc_random"
+                    + " WHERE d = CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))")) {
+      for (int i = 0; i < values.length; i++) {
+        String value = values[i].toPlainString();
+        PreparedStatement select = i % 2 == 0 ? decimal : text;
+        if (i % 2 == 0) {
+          select.setBigDecimal(1, values[i]);
+        } else {
+          select.setString(1, value);
+        }
+        equal(i + "|" + value, rows(select.executeQuery()));
+      }
+    }
+    // A double of up to 15 digits is exactly the decimal that it was written as.
+    try (PreparedStatement p =
+        connection.prepareStatement("SELECT (" + DOUBLE_FORM + ")::VARCHAR")) {
+      for (int i = 0; i < 200; i++) {
+        BigDecimal value = BigDecimal.valueOf(random.nextLong(1_000_000_000_000_000L), 9);
+        p.setDouble(1, value.doubleValue());
+        equal(value.toPlainString(), rows(p.executeQuery()));
+      }
+    }
   }
 
   private static void update() throws SQLException {
@@ -243,13 +344,86 @@ public class JdbcParameters {
             }));
   }
 
-  /** The ways around the driver's limits that the README gives. */
-  private static void documentedWorkarounds() throws SQLException {
+  // The forms that the README gives for a DECIMAL parameter, by the setter they take.
+  private static final String INTEGER_FORM = "(CAST(? AS BIGINT) + 0)";
+  private static final String DOUBLE_FORM =
+      "CAST(CAST(CAST(? AS DOUBLE) + 0 AS VARCHAR) AS DECIMAL(38,9))";
+  private static final String TEXT_FORM = "CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))";
+
+  private static void decimalForms() throws SQLException {
+    // The same statement, with the number converted in Java.
+    String price = "SELECT id FROM jdbc_params WHERE price > ?";
+    equal("1", execute(price, p -> p.setBigDecimal(1, BigDecimal.valueOf(12).setScale(2))));
+    equal("", execute(price, p -> p.setBigDecimal(1, BigDecimal.valueOf(12.5).setScale(2))));
+
+    // Compared with a column, and with more decimals than the column has.
+    price = "SELECT id FROM jdbc_params WHERE price > ";
+    equal("1", execute(price + INTEGER_FORM, p -> p.setInt(1, 12)));
+    equal("", execute(price + INTEGER_FORM, p -> p.setLong(1, 13)));
+    equal("1", execute(price + DOUBLE_FORM, p -> p.setDouble(1, 12.499)));
+    equal("", execute(price + DOUBLE_FORM, p -> p.setDouble(1, 12.501)));
+    equal("1", execute(price + TEXT_FORM, p -> p.setString(1, "12.499")));
+    equal("", execute(price + TEXT_FORM, p -> p.setString(1, "12.501")));
+    // Rounded to the two decimals of the column, this one would be equal.
+    equal("", execute(price.replace(">", "=") + TEXT_FORM, p -> p.setString(1, "12.499")));
+
+    // Next to a column with more digits than a DOUBLE holds, in each place a value can have.
+    String[][] forms = {
+      {INTEGER_FORM, "5", "5.000000000", "124567905.123457001"},
+      {INTEGER_FORM, "9007199254740993", "9007199254740993.000000000", "9007199379308893.123457001"},
+      {DOUBLE_FORM, "0.1", "0.100000000", "124567900.223457001"},
+      {TEXT_FORM, "0.000000001", "0.000000001", "124567900.123457002"},
+      {TEXT_FORM, "12345678901234567.89", "12345678901234567.890000000", "12345679025802468.013457001"},
+    };
+    for (String[] form : forms) {
+      Binder binder =
+          p -> {
+            switch (form[0]) {
+              case INTEGER_FORM -> p.setLong(1, Long.parseLong(form[1]));
+              case DOUBLE_FORM -> p.setDouble(1, Double.parseDouble(form[1]));
+              default -> p.setString(1, new BigDecimal(form[1]).toPlainString());
+            }
+          };
+      String select = "SELECT d::VARCHAR FROM jdbc_long WHERE h = 9007199254740993";
+      resetLong();
+      equal("2", execute("UPDATE jdbc_long SET d = COALESCE(d, " + form[0] + ")", binder));
+      equal("124567900.123457001", execute(select, p -> {}));
+      equal("2", execute("UPDATE jdbc_long SET d = d + " + form[0], binder));
+      equal(form[3], execute(select, p -> {}));
+      equal("2", execute("UPDATE jdbc_long SET d = COALESCE(NULL, " + form[0] + ")", binder));
+      equal(form[2], execute(select, p -> {}));
+      execute("DELETE FROM jdbc_long", p -> {});
+      equal("1", execute("INSERT INTO jdbc_long (d) VALUES (" + form[0] + ")", binder));
+      equal(form[2], execute("SELECT d::VARCHAR FROM jdbc_long", p -> {}));
+      equal(form[2], execute("SELECT d::VARCHAR FROM jdbc_long WHERE d = " + form[0], binder));
+    }
+
+    // What the README warns about. If one of these changes, so must the README.
+    resetLong();
+    execute("INSERT INTO jdbc_long (d) VALUES (9792194813.544539929), (9792194813.5445399)", p -> {});
     equal(
-        "12345678901234567.890000000",
+        "2",
         execute(
-            "SELECT CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))::VARCHAR",
-            p -> p.setString(1, "12345678901234567.89")));
+            "SELECT count(*) FROM jdbc_long WHERE d = CAST(? AS DOUBLE)",
+            p -> p.setDouble(1, 9792194813.544539929)));
+    resetLong();
+    execute("UPDATE jdbc_long SET d = COALESCE(d, CAST(? AS DOUBLE))", p -> p.setDouble(1, 0));
+    equal(
+        "124567900.123456992;124567900.123456992",
+        execute("SELECT d::VARCHAR FROM jdbc_long", p -> {}));
+    equal(
+        "DOUBLE", execute("SELECT typeof(d + ?) FROM jdbc_long LIMIT 1", p -> p.setString(1, "0")));
+    equal(
+        "DECIMAL(38,3)",
+        execute(
+            "SELECT typeof(COALESCE(d, CAST(? AS DECIMAL(38,3)))) FROM jdbc_long LIMIT 1",
+            p -> p.setBigDecimal(1, new BigDecimal("0.000"))));
+    equal(
+        "0.123456790",
+        execute("SELECT " + TEXT_FORM + "::VARCHAR", p -> p.setString(1, "0.1234567899")));
+  }
+
+  private static void otherForms() throws SQLException {
     // With casts the second parameter is known too, and takes a number.
     equal(
         "2",
@@ -259,6 +433,14 @@ public class JdbcParameters {
             p -> {
               p.setInt(1, 2);
               p.setInt(2, 2);
+            }));
+    equal(
+        "0",
+        execute(
+            "UPDATE jdbc_params SET big = big + ? WHERE id = ?",
+            p -> {
+              p.setString(1, "1");
+              p.setInt(2, 999);
             }));
     String[][] texts = {
       {"INTERVAL", "1 day"}, {"INTEGER[]", "[1, 2]"}, {"STRUCT(a INTEGER)", "{'a': 1}"}, {"mood", "ok"}
@@ -276,13 +458,93 @@ public class JdbcParameters {
     execute("DROP TABLE jdbc_text", p -> {});
   }
 
+  /**
+   * The README's section about values that arrive changed: first what the driver does, then the
+   * safe form. If the first half of one fails, the driver got better, and the README can too.
+   */
+  private static void changedByDriver() throws SQLException {
+    execute(
+        "CREATE OR REPLACE TABLE jdbc_driver (i INTEGER, h HUGEINT, ub UBIGINT, ts TIMESTAMP)",
+        p -> {});
+    equal("1.7 -> 1", driver("i", "?", p -> p.setDouble(1, 1.7), "1.7"));
+    execute("UPDATE jdbc_driver SET i = 2", p -> {});
+    equal(
+        "2",
+        execute("SELECT i FROM jdbc_driver WHERE i > " + TEXT_FORM, p -> p.setString(1, "1.7")));
+    equal("", execute("SELECT i FROM jdbc_driver WHERE i = " + TEXT_FORM, p -> p.setString(1, "1.7")));
+
+    String large = "18446744073709551621"; // 2^64 + 5
+    equal(large + " -> 5", driver("h", "?", p -> p.setBigDecimal(1, new BigDecimal(large)), large));
+    equal(
+        large + " -> " + large,
+        driver("h", "CAST(CAST(? AS VARCHAR) AS HUGEINT)", p -> p.setString(1, large), large));
+    String unsigned = "9223372036854775808"; // 2^63
+    equal(
+        unsigned + " -> " + unsigned,
+        driver("ub", "CAST(CAST(? AS VARCHAR) AS UBIGINT)", p -> p.setString(1, unsigned), unsigned));
+
+    equal("7 -> null", driver("i", "?", p -> p.setObject(1, 7, Types.INTEGER, 0), "7"));
+    equal("7 -> null", driver("i", "?", p -> {}, "7"));
+    equal("7 -> 7", driver("i", "?", p -> p.setObject(1, 7, Types.INTEGER), "7"));
+    equal("7 -> 7", driver("i", "?", p -> p.setObject(1, 7), "7"));
+
+    String time = "2024-07-01 12:34:56.123456";
+    equal(
+        time + " -> 2024-07-01 12:34:56.123",
+        driver("ts", "?", p -> p.setTimestamp(1, Timestamp.valueOf(time)), time));
+    equal(
+        time + " -> " + time,
+        driver("ts", "CAST(CAST(? AS VARCHAR) AS TIMESTAMP)", p -> p.setString(1, time), time));
+  }
+
+  /** Stores one value in a column of jdbc_driver and returns "sent -> stored". */
+  private static String driver(String column, String form, Binder binder, String sent)
+      throws SQLException {
+    execute("DELETE FROM jdbc_driver", p -> {});
+    equal("1", execute("INSERT INTO jdbc_driver (" + column + ") VALUES (" + form + ")", binder));
+    return sent + " -> " + execute("SELECT " + column + "::VARCHAR FROM jdbc_driver", p -> {});
+  }
+
+  /** Refusals, most of them by the driver, with the messages that the README quotes. */
   private static void refused() {
     String insert = "INSERT INTO jdbc_params (%s) VALUES (?)";
+    String price = String.format(insert, "price");
     refuses(
-        "more than 15 digits",
-        String.format(insert, "amount"),
-        p -> p.setBigDecimal(1, new BigDecimal("12345678901234567.89")));
+        "Binding value of type INTEGER is not yet supported for expected Arrow type Decimal(10, 2, 128)",
+        price,
+        p -> p.setInt(1, 12));
+    refuses("Binding value of type LONG is not yet supported", price, p -> p.setLong(1, 12));
+    refuses("Binding value of type DOUBLE is not yet supported", price, p -> p.setDouble(1, 12.5));
+    refuses("Binding value of type STRING is not yet supported", price, p -> p.setString(1, "12.50"));
+    refuses(
+        "BigDecimal scale must equal that in the Arrow vector: 1 != 2",
+        price,
+        p -> p.setBigDecimal(1, new BigDecimal("12.5")));
+    refuses(
+        "BigDecimal scale must equal that in the Arrow vector: 3 != 2",
+        "SELECT id FROM jdbc_params WHERE price > ?",
+        p -> p.setBigDecimal(1, new BigDecimal("12.499")));
+    // Why HUGEINT is described as an integer: as DECIMAL(38,0), it would take no setLong.
+    refuses(
+        "Binding value of type LONG is not yet supported",
+        "SELECT CAST(? AS DECIMAL(38,0))",
+        p -> p.setLong(1, 1));
+    // Casts next to a DECIMAL that look right and are not: DuckDB doesn't know these types.
+    refuses(
+        "for expected Arrow type Utf8",
+        "SELECT id FROM jdbc_params WHERE price > CAST(? AS BIGINT)",
+        p -> p.setInt(1, 12));
+    refuses(
+        "for expected Arrow type Utf8",
+        "UPDATE jdbc_params SET amount = amount + ?",
+        p -> p.setInt(1, 12));
+
     refuses("out of range", String.format(insert, "id"), p -> p.setLong(1, 5_000_000_000L));
+    refuses("UBIGINT", "INSERT INTO jdbc_driver (ub) VALUES (?)", p -> p.setLong(1, -1));
+    refuses(
+        "UBIGINT",
+        "INSERT INTO jdbc_driver (ub) VALUES (?)",
+        p -> p.setBigDecimal(1, new BigDecimal("9223372036854775808")));
     // The driver would send the local time without saying so.
     refuses(
         "not yet supported",

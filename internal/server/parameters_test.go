@@ -72,13 +72,16 @@ func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 		{
 			query: "INSERT INTO described VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			types: []arrow.DataType{
-				arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Uint64, arrow.PrimitiveTypes.Float64, arrow.PrimitiveTypes.Float64,
-				arrow.PrimitiveTypes.Float32, arrow.BinaryTypes.String, arrow.FixedWidthTypes.Date32, arrow.FixedWidthTypes.Time32ms,
+				arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Int64, &arrow.Decimal128Type{Precision: 10, Scale: 2},
+				arrow.PrimitiveTypes.Float64, arrow.BinaryTypes.String, arrow.FixedWidthTypes.Date32, arrow.FixedWidthTypes.Time32ms,
 				&arrow.TimestampType{Unit: arrow.Millisecond}, arrow.BinaryTypes.String, arrow.FixedWidthTypes.Boolean,
 				arrow.BinaryTypes.Binary, arrow.BinaryTypes.String, arrow.BinaryTypes.String,
 			},
 		},
 		{query: "SELECT i FROM described WHERE i = ?", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true, dataset: "int32"},
+		// The README's form for setInt on a DECIMAL, and why it has the + 0.
+		{query: "SELECT i FROM described WHERE d > (CAST(? AS BIGINT) + 0)", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true, dataset: "int32"},
+		{query: "SELECT i FROM described WHERE d > CAST(? AS BIGINT)", types: []arrow.DataType{arrow.BinaryTypes.String}, isQuery: true, dataset: "int32"},
 		{query: "SELECT ?", types: []arrow.DataType{arrow.BinaryTypes.String}, isQuery: true, dataset: "utf8"},
 		// An empty text is no INTEGER, so this one is probed with NULL.
 		{query: "SELECT i FROM described WHERE ? IS NULL OR i = ?", types: []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.String}, isQuery: true, dataset: "int32"},
@@ -123,19 +126,21 @@ func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
 	ctx := context.Background()
 	jdbc := s.jdbcClient()
-	s.exec("CREATE TABLE bound (i INTEGER, d DECIMAL(10,2), big DECIMAL(38,9))")
+	s.exec("CREATE TABLE bound (i INTEGER, big DECIMAL(38,9), ub UBIGINT, f FLOAT)")
 	defer s.exec("DROP TABLE bound")
 
-	ins, err := jdbc.Prepare(ctx, "INSERT INTO bound VALUES (?, ?, ?)")
+	ins, err := jdbc.Prepare(ctx, "INSERT INTO bound VALUES (?, ?, ?, ?)")
 	s.Require().NoError(err)
 	defer func() { _ = ins.Close(ctx) }()
-	s.bindJSON(ins, ins.ParameterSchema(), `[
-		{"1": 1, "2": 1.51, "3": 124567900.123457},
-		{"1": 2, "2": 12345678.9, "3": 0.1},
-		{"1": null, "2": null, "3": null}]`)
-	n, err := ins.ExecuteUpdate(ctx)
-	s.Require().NoError(err)
-	s.EqualValues(3, n)
+	insert := func(rows string) error {
+		s.bindJSON(ins, ins.ParameterSchema(), rows)
+		_, err := ins.ExecuteUpdate(ctx)
+		return err
+	}
+	s.Require().NoError(insert(`[
+		{"1": 1, "2": "99999999999999999999999999999.999999999", "3": 9223372036854775807, "4": 0.1},
+		{"1": 2, "2": "-0.000000001", "3": 0, "4": 3e38},
+		{"1": null, "2": null, "3": null, "4": null}]`))
 
 	one := func(query, row string) string {
 		prep, err := jdbc.Prepare(ctx, query)
@@ -144,27 +149,16 @@ func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
 		s.bindJSON(prep, prep.ParameterSchema(), row)
 		return s.queryPrepared(prep)
 	}
-	// DuckDB's own cast from DOUBLE would store 124567900.123456992.
-	s.Equal("124567900.123457000;0.100000000;(null)", one("SELECT big::VARCHAR FROM bound WHERE ?::INTEGER = 1", `[{"1": 1}]`))
-	s.Equal("1", one("SELECT i FROM bound WHERE big = ?", `[{"1": 124567900.123457}]`))
-	// More decimals than the column has must not be rounded to the column.
-	s.Equal("1", one("SELECT i FROM bound WHERE d > ? AND d < 2", `[{"1": 1.505}]`))
-	// Larger than the column's type is legal to compare with.
-	s.Equal("1;2", one("SELECT i FROM bound WHERE d < ? AND i < ?", `[{"1": 1e12, "2": 5000000000}]`))
+	s.Equal("99999999999999999999999999999.999999999;-0.000000001;(null)", one("SELECT big::VARCHAR FROM bound WHERE ?::INTEGER = 1", `[{"1": 1}]`))
+	s.Equal("1", one("SELECT i FROM bound WHERE big = ?", `[{"1": "99999999999999999999999999999.999999999"}]`))
+	s.Equal("DECIMAL(38,9)", one("SELECT typeof(coalesce(big, ?)) FROM bound LIMIT 1", `[{"1": "0.000000000"}]`))
 	s.Equal("INTEGER", one("SELECT typeof(coalesce(?, i)) FROM bound LIMIT 1", `[{"1": 7}]`))
+	// Larger than the column's type is legal to compare with.
+	s.Equal("1;2", one("SELECT i FROM bound WHERE i < ?", `[{"1": 5000000000}]`))
+	s.Equal("1", one("SELECT i FROM bound WHERE f = ?", `[{"1": 0.1}]`))
 
-	s.bindJSON(ins, ins.ParameterSchema(), `[{"1": 5000000000, "2": 1, "3": 1}]`)
-	_, err = ins.ExecuteUpdate(ctx)
-	s.ErrorContains(err, "out of range")
-	s.bindJSON(ins, ins.ParameterSchema(), `[{"1": 5, "2": 1, "3": 12345678901234567.89}]`)
-	_, err = ins.ExecuteUpdate(ctx)
-	s.Equal(codes.InvalidArgument, status.Code(err))
-
-	// A client that chose its own types gets exactly what it sent.
-	own := arrow.NewSchema([]arrow.Field{
-		{Name: "1", Type: arrow.PrimitiveTypes.Int64}, {Name: "2", Type: arrow.PrimitiveTypes.Float64}, {Name: "3", Type: arrow.PrimitiveTypes.Float64},
-	}, nil)
-	s.bindJSON(ins, own, `[{"1": 9, "2": 1, "3": 12345678901234567.89}]`)
-	_, err = ins.ExecuteUpdate(ctx)
-	s.NoError(err)
+	s.ErrorContains(insert(`[{"1": 5000000000}]`), "out of range")
+	s.Equal(codes.InvalidArgument, status.Code(insert(`[{"3": -1}]`)))
+	s.Equal(codes.InvalidArgument, status.Code(insert(`[{"4": 1e39}]`)))
+	s.Equal("3", one("SELECT count(*) FROM bound WHERE ?::INTEGER = 1", `[{"1": 1}]`), "a refused row was stored")
 }

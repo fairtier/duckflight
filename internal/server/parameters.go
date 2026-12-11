@@ -4,9 +4,7 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -21,23 +19,22 @@ import (
 //
 // The Arrow JDBC driver can bind nothing without it: it has exactly the
 // parameters that the server describes, and it converts every value to the
-// described Arrow type before sending it. So the types below are not the ones
-// DuckDB would export for a column. They are the ones that the driver fills in
-// without failing or changing the value:
+// described Arrow type before sending it. So the types below are not always
+// DuckDB's. They are the ones that the driver fills in without changing the
+// value:
 //
 //   - integers as int64, because the driver cuts a long to the described width
 //     without an error,
-//   - DECIMAL and HUGEINT as float64, because for an Arrow decimal the driver
-//     takes only a BigDecimal of exactly the described scale,
+//   - DECIMAL as a decimal of the same scale, for which the driver takes only a
+//     BigDecimal of that scale. It would take any number for a float64, and
+//     round it there,
+//   - FLOAT as float64, because the driver turns a number that is too large
+//     for a float32 into infinity,
 //   - timestamps and times in milliseconds, because the driver writes
 //     milliseconds whatever unit is described,
 //   - TIMESTAMPTZ as text, because for a timestamp the driver sends the local
 //     wall-clock time without its zone: east or west of UTC, the value would be
 //     hours off and nothing would fail. Text with an offset is exact.
-//
-// Clients that send their own types (ADBC) are not affected: a value is
-// converted back only when its field carries paramTypeKey, which means that the
-// client built its batch from our description.
 //
 // Other clients are not told anything. Go's database/sql over ADBC would insist
 // on exactly the described Go type, where it otherwise sends what it is given.
@@ -55,11 +52,9 @@ func isJDBCDriver(ctx context.Context) bool {
 }
 
 // paramTypeKey is the field metadata that names the DuckDB type of a described
-// parameter.
+// parameter. The driver sends it back with the values, and only values that
+// carry it are converted.
 const paramTypeKey = "duckflight.parameter_type"
-
-// maxFloatInt is 2^53: a float64 holds every whole number up to it.
-const maxFloatInt = 1 << 53
 
 // describeParams returns the Flight SQL parameter schema of query and the
 // values to bind for its schema probe. Both are nil when it has no parameters.
@@ -108,16 +103,14 @@ func paramArrowType(p engine.Param) (dt arrow.DataType, name string) {
 		return arrow.PrimitiveTypes.Int64, "USMALLINT"
 	case duckdb.TYPE_UINTEGER:
 		return arrow.PrimitiveTypes.Int64, "UINTEGER"
-	case duckdb.TYPE_BIGINT:
+	case duckdb.TYPE_BIGINT, duckdb.TYPE_HUGEINT, duckdb.TYPE_UHUGEINT:
 		return arrow.PrimitiveTypes.Int64, ""
 	case duckdb.TYPE_UBIGINT:
-		return arrow.PrimitiveTypes.Uint64, ""
-	case duckdb.TYPE_HUGEINT, duckdb.TYPE_UHUGEINT:
-		return arrow.PrimitiveTypes.Float64, "DECIMAL(38,0)"
+		return arrow.PrimitiveTypes.Int64, "UBIGINT"
 	case duckdb.TYPE_DECIMAL:
-		return arrow.PrimitiveTypes.Float64, fmt.Sprintf("DECIMAL(%d,%d)", p.Width, p.Scale)
+		return &arrow.Decimal128Type{Precision: int32(p.Width), Scale: int32(p.Scale)}, ""
 	case duckdb.TYPE_FLOAT:
-		return arrow.PrimitiveTypes.Float32, ""
+		return arrow.PrimitiveTypes.Float64, "FLOAT"
 	case duckdb.TYPE_DOUBLE:
 		return arrow.PrimitiveTypes.Float64, ""
 	case duckdb.TYPE_DATE:
@@ -141,15 +134,27 @@ func paramArrowType(p engine.Param) (dt arrow.DataType, name string) {
 func restoreParam(v any, typeName string) (any, error) {
 	switch v := v.(type) {
 	case int64:
+		if typeName == "UBIGINT" && v < 0 {
+			return nil, status.Error(codes.InvalidArgument,
+				"a UBIGINT parameter got a negative number, or one from 2^63 on, which the JDBC driver can't send as a number; "+
+					"for the latter, write CAST(CAST(? AS VARCHAR) AS UBIGINT) and use setString")
+		}
 		return narrowInt(v, typeName), nil
 	case float64:
-		var width, scale int
-		if _, err := fmt.Sscanf(typeName, "DECIMAL(%d,%d)", &width, &scale); err != nil {
-			return v, nil
+		if typeName == "FLOAT" {
+			return narrowFloat(v)
 		}
-		return decimalFromFloat(v, width, scale)
 	}
 	return v, nil
+}
+
+// narrowFloat rounds v to a float32, as DuckDB does with a number in the SQL.
+func narrowFloat(v float64) (any, error) {
+	f := float32(v)
+	if math.IsInf(float64(f), 0) && !math.IsInf(v, 0) {
+		return nil, status.Error(codes.InvalidArgument, "a number is too large for a FLOAT parameter; write CAST(? AS DOUBLE)")
+	}
+	return f, nil
 }
 
 // narrowInt converts v to the parameter's own integer type, so that the
@@ -171,40 +176,4 @@ func narrowInt(v int64, typeName string) any {
 		return uint32(v)
 	}
 	return v
-}
-
-// decimalFromFloat prepares a float64 for a DECIMAL(width,scale) parameter.
-//
-// A float64 keeps 15 digits. A number with more may have been changed on the
-// client, where nobody noticed, so it is refused unless the changed digits are
-// beyond the parameter's scale. What remains undetected is a long number that
-// rounds to a short one, such as 100000000000.000001.
-func decimalFromFloat(v float64, width, scale int) (any, error) {
-	abs := math.Abs(v)
-	// Below this many of the type's smallest units, rounding to the scale gives
-	// the client's number: both conversions together are off by less than half
-	// a unit.
-	exactUnits := 1e15
-	if scale == 0 {
-		exactUnits = maxFloatInt
-	}
-	// Above this, the number is too large for the type: every value of the
-	// type compares with it correctly, and storing it fails.
-	limit := math.Pow10(width - scale)
-	if math.IsNaN(v) || abs*math.Pow10(scale) < exactUnits || abs > limit {
-		return v, nil
-	}
-
-	mantissa, _, _ := strings.Cut(strconv.FormatFloat(abs, 'e', -1, 64), "e")
-	if digits := len(strings.Replace(mantissa, ".", "", 1)); digits > 15 || abs >= maxFloatInt {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"a number for a DECIMAL(%d,%d) parameter has more than 15 digits, and the client sent it as a DOUBLE, which can't hold them; "+
-				"write CAST(CAST(? AS VARCHAR) AS DECIMAL(%d,%d)) and bind it as a string", width, scale, width, scale)
-	}
-	if abs == limit {
-		return v, nil // too large as well, and known to be exact
-	}
-	// As text, because DuckDB's cast from DOUBLE multiplies by the scale and is
-	// off by a few units here.
-	return strconv.FormatFloat(v, 'f', -1, 64), nil
 }
