@@ -285,10 +285,10 @@ public class JdbcParameters {
     }
     // A double of up to 15 digits is exactly the decimal that it was written as.
     try (PreparedStatement p =
-        connection.prepareStatement("SELECT (" + DOUBLE_FORM + ")::VARCHAR")) {
+        connection.prepareStatement("SELECT (" + TEXT_FORM + ")::VARCHAR")) {
       for (int i = 0; i < 200; i++) {
         BigDecimal value = BigDecimal.valueOf(random.nextLong(1_000_000_000_000_000L), 9);
-        p.setDouble(1, value.doubleValue());
+        p.setString(1, BigDecimal.valueOf(value.doubleValue()).toPlainString());
         equal(value.toPlainString(), rows(p.executeQuery()));
       }
     }
@@ -346,8 +346,6 @@ public class JdbcParameters {
 
   // The forms that the README gives for a DECIMAL parameter, by the setter they take.
   private static final String INTEGER_FORM = "(CAST(? AS BIGINT) + 0)";
-  private static final String DOUBLE_FORM =
-      "CAST(CAST(CAST(? AS DOUBLE) + 0 AS VARCHAR) AS DECIMAL(38,9))";
   private static final String TEXT_FORM = "CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))";
 
   private static void decimalForms() throws SQLException {
@@ -360,8 +358,6 @@ public class JdbcParameters {
     price = "SELECT id FROM jdbc_params WHERE price > ";
     equal("1", execute(price + INTEGER_FORM, p -> p.setInt(1, 12)));
     equal("", execute(price + INTEGER_FORM, p -> p.setLong(1, 13)));
-    equal("1", execute(price + DOUBLE_FORM, p -> p.setDouble(1, 12.499)));
-    equal("", execute(price + DOUBLE_FORM, p -> p.setDouble(1, 12.501)));
     equal("1", execute(price + TEXT_FORM, p -> p.setString(1, "12.499")));
     equal("", execute(price + TEXT_FORM, p -> p.setString(1, "12.501")));
     // Rounded to the two decimals of the column, this one would be equal.
@@ -371,17 +367,16 @@ public class JdbcParameters {
     String[][] forms = {
       {INTEGER_FORM, "5", "5.000000000", "124567905.123457001"},
       {INTEGER_FORM, "9007199254740993", "9007199254740993.000000000", "9007199379308893.123457001"},
-      {DOUBLE_FORM, "0.1", "0.100000000", "124567900.223457001"},
       {TEXT_FORM, "0.000000001", "0.000000001", "124567900.123457002"},
       {TEXT_FORM, "12345678901234567.89", "12345678901234567.890000000", "12345679025802468.013457001"},
     };
     for (String[] form : forms) {
       Binder binder =
           p -> {
-            switch (form[0]) {
-              case INTEGER_FORM -> p.setLong(1, Long.parseLong(form[1]));
-              case DOUBLE_FORM -> p.setDouble(1, Double.parseDouble(form[1]));
-              default -> p.setString(1, new BigDecimal(form[1]).toPlainString());
+            if (form[0].equals(INTEGER_FORM)) {
+              p.setLong(1, Long.parseLong(form[1]));
+            } else {
+              p.setString(1, new BigDecimal(form[1]).toPlainString());
             }
           };
       String select = "SELECT d::VARCHAR FROM jdbc_long WHERE h = 9007199254740993";
@@ -398,7 +393,35 @@ public class JdbcParameters {
       equal(form[2], execute("SELECT d::VARCHAR FROM jdbc_long WHERE d = " + form[0], binder));
     }
 
+    // A double, as text. DuckDB doesn't round every number with an exponent correctly, so it must
+    // not get one.
+    String text = "SELECT " + TEXT_FORM + "::VARCHAR";
+    Object[][] doubles = {
+      {6E-13, "0.000000000"},
+      {0.1 + 0.2 - 0.3, "0.000000000"},
+      {1E-7, "0.000000100"},
+      {1E22, "10000000000000000000000.000000000"},
+      {-12.499, "-12.499000000"},
+      {-6E-13, "0.000000000"},
+    };
+    for (Object[] number : doubles) {
+      BigDecimal value = BigDecimal.valueOf((double) number[0]);
+      equal((String) number[1], execute(text, p -> p.setString(1, value.toPlainString())));
+    }
+
     // What the README warns about. If one of these changes, so must the README.
+    equal(
+        "0.000000001",
+        execute(text, p -> p.setString(1, BigDecimal.valueOf(6E-13).toString())));
+    String optional = "SELECT id FROM jdbc_params WHERE (? IS NULL OR price = %s)";
+    Binder close =
+        p -> {
+          p.setString(1, "12.501");
+          p.setString(2, "12.501");
+        };
+    equal("1", execute(String.format(optional, "?"), close));
+    equal("", execute(String.format(optional, TEXT_FORM), close));
+    equal("DOUBLE", execute("SELECT typeof(1.5 / " + INTEGER_FORM + ")", p -> p.setInt(1, 2)));
     resetLong();
     execute("INSERT INTO jdbc_long (d) VALUES (9792194813.544539929), (9792194813.5445399)", p -> {});
     equal(
@@ -418,6 +441,11 @@ public class JdbcParameters {
         execute(
             "SELECT typeof(COALESCE(d, CAST(? AS DECIMAL(38,3)))) FROM jdbc_long LIMIT 1",
             p -> p.setBigDecimal(1, new BigDecimal("0.000"))));
+    equal(
+        "0.123456789",
+        execute(
+            "SELECT COALESCE(0.123456789012345678::DECIMAL(38,18), " + TEXT_FORM + ")::VARCHAR",
+            p -> p.setString(1, "0")));
     equal(
         "0.123456790",
         execute("SELECT " + TEXT_FORM + "::VARCHAR", p -> p.setString(1, "0.1234567899")));
@@ -442,6 +470,10 @@ public class JdbcParameters {
               p.setString(1, "1");
               p.setInt(2, 999);
             }));
+    equal(
+        "1152921504606846977",
+        execute(
+            "SELECT big + CAST(? AS BIGINT) FROM jdbc_params WHERE id = 1", p -> p.setInt(1, 1)));
     String[][] texts = {
       {"INTERVAL", "1 day"}, {"INTEGER[]", "[1, 2]"}, {"STRUCT(a INTEGER)", "{'a': 1}"}, {"mood", "ok"}
     };
@@ -472,6 +504,8 @@ public class JdbcParameters {
         "2",
         execute("SELECT i FROM jdbc_driver WHERE i > " + TEXT_FORM, p -> p.setString(1, "1.7")));
     equal("", execute("SELECT i FROM jdbc_driver WHERE i = " + TEXT_FORM, p -> p.setString(1, "1.7")));
+
+    equal("NaN -> 0", driver("i", "?", p -> p.setDouble(1, Double.NaN), "NaN"));
 
     String large = "18446744073709551621"; // 2^64 + 5
     equal(large + " -> 5", driver("h", "?", p -> p.setBigDecimal(1, new BigDecimal(large)), large));
@@ -524,6 +558,14 @@ public class JdbcParameters {
         "BigDecimal scale must equal that in the Arrow vector: 3 != 2",
         "SELECT id FROM jdbc_params WHERE price > ?",
         p -> p.setBigDecimal(1, new BigDecimal("12.499")));
+    refuses(
+        "BigDecimal precision cannot be greater than that in the Arrow vector: 11 > 10",
+        "SELECT id FROM jdbc_params WHERE price < ?",
+        p -> p.setBigDecimal(1, new BigDecimal("123456789.00")));
+    refuses(
+        "Binding value of type NUMBER is not yet supported for expected Arrow type Utf8",
+        "SELECT price + ? FROM jdbc_params",
+        p -> p.setBigDecimal(1, new BigDecimal("1.00")));
     // Why HUGEINT is described as an integer: as DECIMAL(38,0), it would take no setLong.
     refuses(
         "Binding value of type LONG is not yet supported",

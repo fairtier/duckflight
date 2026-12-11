@@ -254,69 +254,66 @@ databow --driver flightsql --uri grpc+tls://duckflight.example.com:443 \
 ## Parameters over JDBC
 
 Prepared statements take `?` parameters with the Arrow Flight SQL JDBC driver
-19.0.0 or newer. DuckFlight recognizes the driver by its user agent, so an older
-driver, or a proxy that replaces the user agent, turns them off. Every `setInt`,
-`setString`, … then fails with `parameter ordinal 1 out of range`.
+19.0.0 or newer. What its error messages mean:
+
+| Message | Fix |
+|---|---|
+| `parameter ordinal 1 out of range` | Update the driver to 19.0.0 or newer. DuckFlight recognizes it by its user agent, so a proxy that replaces that has the same effect |
+| `Binding value of type INTEGER is not yet supported for expected Arrow type Decimal(10, 2, 128)`, also with `LONG`, `DOUBLE` or `STRING` | Use a [form for decimals](#decimals) |
+| `BigDecimal scale must equal that in the Arrow vector: 1 != 2` | `setBigDecimal(1, x.setScale(2))`. If that throws because it would round, use the text form for [decimals](#decimals) |
+| `BigDecimal precision cannot be greater than that in the Arrow vector: 11 > 10` | The number has more digits than the column can hold. To compare with it, use the text form for [decimals](#decimals) |
+| `Binding value of type NUMBER is not yet supported for expected Arrow type Utf8`, also with `INTEGER`, `LONG` or `DOUBLE` | DuckDB can't tell the parameter's type. Next to a `DECIMAL`, use a [form for decimals](#decimals); elsewhere `setString`, or a cast as in the last row below |
 
 The driver accepts only the Java type that fits the parameter's SQL type:
 
 | Parameter | Bind it with |
 |---|---|
 | Integers | any number without a fraction |
-| `DECIMAL` | `setBigDecimal` with exactly the scale of the column; for anything else, see below |
+| `DECIMAL` | `setBigDecimal` with exactly the scale of the column; for anything else, see [Decimals](#decimals) |
 | `FLOAT`, `DOUBLE` | any number |
 | `TIMESTAMP` | `setTimestamp`; not `setDate` |
 | `TIMESTAMPTZ` | `setString` with an offset: `2024-07-01T12:00:00+02:00`. `setTimestamp` is refused, because the driver sends the local time without its zone |
 | `UUID`, `INTERVAL`, `ENUM`, lists and other nested types | `setString` |
-| A type that the SQL doesn't tell, as in `SELECT ?`, `? IS NULL` or `balance + ?`, and often the parameters after it in the same condition | `setString`, or write `CAST(? AS INTEGER)` and use `setInt`. Cast to the type that the parameter is compared with: DuckDB doesn't know one that it has to cast twice |
+| Calculations such as `balance + ?` | a cast to the column's type; for a `DECIMAL`, a [form for decimals](#decimals) |
+| A type that the SQL doesn't tell, as in `SELECT ?` or `? IS NULL`, and often the parameters after it in the same condition | `setString`, or write `CAST(? AS INTEGER)` and use `setInt`. Cast to exactly the type that the parameter is compared with |
 
 Use one connection per thread. In the driver, two threads that share one can get
 each other's rows.
 
 ### Decimals
 
-For a `DECIMAL`, the driver takes nothing but a `BigDecimal` of the same scale.
-Otherwise it fails with one of these messages:
+Where the Java code can't call `setBigDecimal` with the column's scale, put one
+of these in the SQL instead of the `?`:
 
-```
-Binding value of type INTEGER is not yet supported for expected Arrow type Decimal(10, 2, 128)
-BigDecimal scale must equal that in the Arrow vector: 1 != 2
-```
-
-In Java, set the scale, here for a `DECIMAL(10,2)`. `setScale` throws if it
-would have to round:
-
-```java
-statement.setBigDecimal(1, BigDecimal.valueOf(12).setScale(2));
-```
-
-Or put one of these in the SQL instead of the `?`. They work wherever a value
-can stand: `price > …`, `COALESCE(price, …)`, `price + …`, `VALUES (…)`.
-
-| To use | Write instead of `?` | Exact |
-|---|---|---|
-| `setInt`, `setLong` | `(CAST(? AS BIGINT) + 0)` | yes |
-| `setString`; a `BigDecimal` of any scale with `setString(1, x.toPlainString())` | `CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))` | yes, up to 9 decimals; more are rounded |
-| `setDouble` | `CAST(CAST(CAST(? AS DOUBLE) + 0 AS VARCHAR) AS DECIMAL(38,9))` | yes for the shortest decimal that stands for that `double`, up to 9 decimals; more are rounded |
-
-For example, with `setInt`:
+| Form | Bind it with |
+|---|---|
+| Whole numbers: `(CAST(? AS BIGINT) + 0)` | `setInt`, `setLong` |
+| Text: `CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))`, where `DECIMAL(38,9)` is **your column's type**, or one with more decimals | `setString(1, x.toPlainString())` for a `BigDecimal`, `setString(1, BigDecimal.valueOf(x).toPlainString())` for a `double` |
 
 ```sql
 SELECT * FROM orders WHERE price > (CAST(? AS BIGINT) + 0);
 UPDATE orders SET price = COALESCE(price, (CAST(? AS BIGINT) + 0));
 ```
 
-- The `+ 0` is needed. Without it DuckDB casts the parameter twice, doesn't tell
-  its type, and the driver refuses `setInt` again: `Binding value of type INTEGER
-  is not yet supported for expected Arrow type Utf8`.
-- `DECIMAL(38,9)` stands for the type of the column. One with fewer decimals
-  is dangerous: `COALESCE(amount, CAST(? AS DECIMAL(38,3)))` rounds `amount` too.
-- `balance + ?` needs one of these forms. With `setString` it also runs without,
-  but DuckDB then computes in `DOUBLE`.
-- `DOUBLE` holds about 15 digits, and a single one turns the whole expression
-  into `DOUBLE`, the column included. `amount = CAST(? AS DOUBLE)` can match
-  other long decimals that are close, and an `UPDATE` with
-  `COALESCE(amount, CAST(? AS DOUBLE))` changes `amount` itself.
+Some shorter ways fail, or give a wrong result without an error:
+
+- **`CAST(? AS BIGINT)` without the `+ 0`:** DuckDB casts it twice, can't tell its
+  type, and `setInt` is refused.
+- **A cast to fewer decimals than the column has:** `COALESCE(amount, CAST(… AS
+  DECIMAL(38,9)))` cuts a `DECIMAL(38,18)` column to 9 decimals.
+- **`setString` without the cast:** in `(? IS NULL OR price = ?)`, DuckDB rounds the
+  text to the column's type first, so `12.501` finds 12.50. If the value can have
+  more decimals than the column, cast to a type that has them too. In
+  `balance + ?`, DuckDB computes in `DOUBLE`.
+- **`toString()` instead of `toPlainString()`:** it can write `6E-13`, which DuckDB
+  turns into 0.000000001 instead of 0.
+- **`CAST(? AS DOUBLE)`:** a `DOUBLE` holds about 15 digits and turns the whole
+  expression into `DOUBLE`. A comparison can match other long decimals, and an
+  `UPDATE` with `COALESCE(amount, CAST(? AS DOUBLE))` changes `amount` itself.
+
+With a type that has no room for more digits, such as a full `DECIMAL(38,0)` or a
+`DECIMAL(38,38)`, some forms fail, always with an error. A division with `/` always
+gives a `DOUBLE` in DuckDB.
 
 ### Values the driver changes before they reach the server
 
@@ -325,6 +322,7 @@ DuckFlight can't see any of these, so it can't refuse them:
 | In Java | What arrives | Safe form |
 |---|---|---|
 | A fraction on an integer parameter: `setDouble(1, 1.7)` | `1` | `CAST(CAST(? AS VARCHAR) AS DECIMAL(38,9))` and `setString` |
+| `NaN` on an integer parameter | `0` | check `Double.isNaN(x)` first |
 | A whole number that doesn't fit a Java `long`, on an integer parameter: `setBigDecimal` with 2<sup>64</sup> + 5 on a `HUGEINT` | `5` | `CAST(CAST(? AS VARCHAR) AS HUGEINT)` and `setString` |
 | `setObject(1, 7, Types.INTEGER, 0)`, the one with a scale, for any type; also a parameter that was never set | `NULL` | `setObject(1, 7, Types.INTEGER)` or `setObject(1, 7)` |
 | Anything below a millisecond in `setTimestamp` | cut off | `CAST(CAST(? AS VARCHAR) AS TIMESTAMP)` and `setString` |
