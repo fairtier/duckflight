@@ -205,9 +205,9 @@ func (s *IcebergSuite) TestIcebergReadOnly_SecretRotation() {
 	_, err = s.client.ExecuteUpdate(ctx, "CREATE TABLE lake.default.ro_rot AS SELECT 1 AS i")
 	s.Require().NoError(err)
 
-	ins, err := s.minioC.Inspect(ctx)
+	ins, err := s.lake.minioC.Inspect(ctx)
 	s.Require().NoError(err)
-	endpoint := net.JoinHostPort(ins.NetworkSettings.Networks[s.network.Name].IPAddress.String(), "9000")
+	endpoint := net.JoinHostPort(ins.NetworkSettings.Networks[s.lake.network.Name].IPAddress.String(), "9000")
 	secret := func(key string) string {
 		return fmt.Sprintf(`CREATE OR REPLACE SECRET s3_secret (TYPE s3, KEY_ID '%s', SECRET '%s',
 			ENDPOINT '%s', REGION 'local-01', URL_STYLE 'path', USE_SSL false)`, minioUser, key, endpoint)
