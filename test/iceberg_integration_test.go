@@ -66,6 +66,7 @@ type IcebergSuite struct {
 	migrateC    testcontainers.Container
 	lakekeeperC testcontainers.Container
 	catalogURL  string
+	warehouseID string
 }
 
 func (s *IcebergSuite) SetupSuite() {
@@ -196,6 +197,7 @@ func (s *IcebergSuite) SetupSuite() {
 	}
 	s.Require().NoError(json.Unmarshal(whResp, &whResult))
 	s.Require().NotEmpty(whResult.WarehouseID, "warehouse-id missing from response")
+	s.warehouseID = whResult.WarehouseID
 
 	// 8. Deliberately no `default` namespace: nothing in a real deployment
 	// creates one, and a suite that pre-created it hid the bug
@@ -510,6 +512,68 @@ func (s *IcebergSuite) TestIceberg_MissingTableKeepsPoolAlive() {
 	s.Require().Len(recs, 1)
 	s.Equal("lake.default", recs[0].Column(0).ValueStr(0),
 		"replacement connections should still boot into lake.default")
+}
+
+// TestIceberg_NaN: NaN in an Iceberg DOUBLE column is found by the filters a
+// client writes for it. DuckDB 2.0 prunes Parquet row groups on min/max that
+// leave NaN out; the boot's parquet_can_have_nan covers files written without a
+// nan_count (internal/engine TestParquetNaNOutsideStatistics), and this covers
+// a table DuckFlight writes itself.
+func (s *IcebergSuite) TestIceberg_NaN() {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const table = "lake.default.nan_values"
+	_, err := s.client.ExecuteUpdate(ctx, "DROP TABLE IF EXISTS "+table)
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, "CREATE TABLE "+table+" (x DOUBLE)")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, "INSERT INTO "+table+" VALUES (1), (2), ('NaN'::DOUBLE), (3)")
+	s.Require().NoError(err)
+
+	for _, where := range []string{"isnan(x)", "x = 'NaN'::DOUBLE", "x > 100"} {
+		recs := s.execQuery("SELECT count(*)::VARCHAR FROM " + table + " WHERE " + where)
+		s.Require().Len(recs, 1)
+		s.Equal("1", recs[0].Column(0).ValueStr(0), where)
+		releaseRecs(recs)
+	}
+}
+
+// TestIceberg_FormatVersion2: tables DuckFlight creates stay Iceberg format v2,
+// and a DELETE writes Parquet position deletes rather than v3 deletion vectors.
+// Every other reader of the lake (Rill on DuckDB 1.5, pyiceberg in
+// iceberg-maintenance) has to keep reading what DuckFlight writes.
+func (s *IcebergSuite) TestIceberg_FormatVersion2() {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const table = "format_v2"
+	_, err := s.client.ExecuteUpdate(ctx, "DROP TABLE IF EXISTS lake.default."+table)
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, "CREATE TABLE lake.default."+table+" (i INT)")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, "INSERT INTO lake.default."+table+" VALUES (1), (2)")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, "DELETE FROM lake.default."+table+" WHERE i = 1")
+	s.Require().NoError(err)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		s.catalogURL+"/v1/"+s.warehouseID+"/namespaces/default/tables/"+table, nil)
+	s.Require().NoError(err)
+	resp, err := http.DefaultClient.Do(req)
+	s.Require().NoError(err)
+	defer func() { _ = resp.Body.Close() }()
+	s.Require().Equal(http.StatusOK, resp.StatusCode)
+	var loaded struct {
+		Metadata struct {
+			FormatVersion int `json:"format-version"`
+		} `json:"metadata"`
+	}
+	s.Require().NoError(json.NewDecoder(resp.Body).Decode(&loaded))
+	s.Equal(2, loaded.Metadata.FormatVersion)
+
+	recs := s.execQuery("SELECT string_agg(DISTINCT content || ':' || file_format, ',') FROM iceberg_metadata('lake.default." + table + "') WHERE content <> 'DATA'")
+	defer releaseRecs(recs)
+	s.Require().Len(recs, 1)
+	s.Equal("POSITION_DELETES:parquet", recs[0].Column(0).ValueStr(0))
 }
 
 // TestIceberg_MultiStatementRunsOnce: multi-statement SQL leaves the same rows

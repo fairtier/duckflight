@@ -42,6 +42,11 @@ type txnState struct {
 	createdAt  time.Time
 	lastUsed   atomic.Int64 // unix nanos
 
+	// abortedRollbacks is the connection's [engine.ArrowConn.AbortedRollbacks]
+	// when this handle was opened. A later value means the server rolled back
+	// an invalidated transaction this handle was part of.
+	abortedRollbacks uint64
+
 	// mu serializes use of conn across RPCs. DuckDB connections are not
 	// goroutine-safe, and an anonymous transaction's connection is otherwise
 	// reachable from any concurrent RPC carrying the same transaction id.
@@ -56,6 +61,14 @@ func newTxnState(p *plane) *txnState {
 }
 
 func (ts *txnState) touch() { ts.lastUsed.Store(time.Now().UnixNano()) }
+
+// rolledBackOn reports whether the server has rolled this handle's transaction
+// back. Comparing the connection's transaction state wouldn't do: the state says
+// nothing about which transaction is open, and the client may have started
+// another one on the same session since.
+func (ts *txnState) rolledBackOn(ac *engine.ArrowConn) bool {
+	return ac.AbortedRollbacks() != ts.abortedRollbacks
+}
 
 func (ts *txnState) idleFor(now time.Time) time.Duration {
 	return now.Sub(time.Unix(0, ts.lastUsed.Load()))
@@ -167,12 +180,17 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 	// transaction on this connection (e.g. a concurrent client layer ran SQL
 	// BEGIN first). Running BEGIN inside a txn doesn't just fail — it leaves
 	// DuckDB's txn in an aborted state, breaking every subsequent statement.
-	alreadyInTxn, probeErr := ac.InExplicitTransaction(ctx)
+	txn, probeErr := ac.TransactionState(ctx)
 	if probeErr != nil {
 		abort()
 		return nil, otelutil.Failed(span,
 			status.Errorf(codes.Internal, "failed to probe transaction state: %s", probeErr))
 	}
+	if txn == engine.TxnStateAborted {
+		release()
+		return nil, otelutil.Failed(span, errTxnAborted)
+	}
+	alreadyInTxn := txn == engine.TxnStateActive
 
 	if !alreadyInTxn {
 		// Mark before issuing BEGIN, not after: if the connection ends up in a
@@ -204,6 +222,7 @@ func (s *DuckFlightSQLServer) BeginTransaction(
 	}
 
 	state := newTxnState(p)
+	state.abortedRollbacks = ac.AbortedRollbacks()
 	if sess != nil {
 		state.sess, state.ownSession = sess, ownSession
 		// Drop the per-RPC session lock; future RPCs on this txn re-acquire it.
@@ -291,21 +310,46 @@ func (s *DuckFlightSQLServer) EndTransaction(
 		}
 	}()
 
+	// The server already rolled this transaction back, through another handle
+	// or a SQL COMMIT. A commit must not read as success, and neither must touch
+	// the connection, which may be in a newer transaction by now.
+	if ts.rolledBackOn(ac) {
+		txnCountAdd(ctx, "rollback")
+		if req.GetAction() == flightsql.EndTransactionCommit {
+			return otelutil.Failed(span, errTxnRolledBack)
+		}
+		return nil
+	}
+
 	// Pre-flight: if DuckDB isn't actually in an explicit transaction (a
 	// concurrent client layer may have already committed/rolled back via SQL),
 	// the corresponding COMMIT/ROLLBACK would error with "no transaction is
 	// active". Skip it.
-	inTxn, probeErr := ac.InExplicitTransaction(ctx)
+	txn, probeErr := ac.TransactionState(ctx)
 	if probeErr != nil {
 		return otelutil.Failed(span,
 			status.Errorf(codes.Internal, "failed to probe transaction state: %s", probeErr))
 	}
-	if !inTxn {
+	if txn == engine.TxnStateNone {
 		// Another client layer already finalized the DuckDB transaction via raw
 		// SQL, so there is nothing to commit or roll back here. Still counted:
 		// from the client's point of view the transaction ended.
 		span.AddEvent("transaction.already_finalized")
 		txnCountAdd(ctx, op)
+		return nil
+	}
+	if txn == engine.TxnStateAborted {
+		// Recorded for both actions: other handles on this session were part of
+		// the same transaction, and their commit must not read as success.
+		err := ac.RollbackAborted(ctx)
+		if err != nil {
+			return otelutil.Failed(span,
+				status.Errorf(codes.Internal, "failed to roll back aborted transaction: %s", err))
+		}
+		txnCountAdd(ctx, "rollback")
+		if req.GetAction() == flightsql.EndTransactionCommit {
+			return otelutil.Failed(span, errTxnRolledBack)
+		}
 		return nil
 	}
 

@@ -50,11 +50,11 @@ func TestReleaseDoesNotLeakTransaction(t *testing.T) {
 	}
 	defer eng.Pool.Release(next)
 
-	inTxn, err := next.InExplicitTransaction(ctx)
+	state, err := next.TransactionState(ctx)
 	if err != nil {
-		t.Fatalf("InExplicitTransaction: %v", err)
+		t.Fatalf("TransactionState: %v", err)
 	}
-	if inTxn {
+	if state != TxnStateNone {
 		t.Fatal("connection was pooled while still inside a transaction")
 	}
 

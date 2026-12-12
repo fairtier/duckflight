@@ -73,7 +73,8 @@ type ReadOnlyConfig struct {
 	// allowed_directories). Iceberg metadata and data files are read through
 	// it, so it must cover the warehouse location. nil means ["s3://"] when
 	// an Iceberg catalog is configured and nothing otherwise; narrow it to
-	// the warehouse bucket (e.g. "s3://warehouse/") where possible.
+	// the warehouse bucket (e.g. "s3://warehouse/") where possible. The
+	// Iceberg catalog endpoint and OAuth2 token URI are added to it always.
 	AllowedDirectories []string
 }
 

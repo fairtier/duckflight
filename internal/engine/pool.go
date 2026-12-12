@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/duckdb/duckdb-go/v2"
 	"go.opentelemetry.io/otel/trace"
@@ -26,6 +28,10 @@ type ArrowConn struct {
 	// (SET, PRAGMA, ATTACH, CREATE TEMP …) ran on this connection, so the
 	// pool must not hand it to another client. See [ArrowConn.MarkDirty].
 	dirty atomic.Bool
+
+	// abortedRollbacks counts server-initiated rollbacks of invalidated
+	// transactions. See [ArrowConn.RollbackAborted].
+	abortedRollbacks atomic.Uint64
 }
 
 // MarkDirty flags the connection as carrying client-visible connection-local
@@ -63,17 +69,82 @@ func (ac *ArrowConn) BeginTx(ctx context.Context) (driver.Tx, error) {
 	return beginner.BeginTx(ctx, driver.TxOptions{})
 }
 
-// TxnIntent classifies a transaction-control statement's direction —
-// whether it starts a new transaction or ends an existing one. Returned by
-// [ArrowConn.ClassifyTxnStatement] alongside the parser-level confirmation
-// that the statement is in fact transaction-control.
+// TxnIntent classifies a transaction-control statement's direction. Returned by
+// [ArrowConn.ClassifyTxnStatement] alongside the parser-level confirmation that
+// the statement is in fact transaction-control.
 type TxnIntent int
 
 const (
-	TxnIntentNone  TxnIntent = iota // not a transaction-control statement
-	TxnIntentBegin                  // BEGIN / START TRANSACTION
-	TxnIntentEnd                    // COMMIT / ROLLBACK / ABORT / END
+	TxnIntentNone     TxnIntent = iota // not a transaction-control statement
+	TxnIntentBegin                     // BEGIN / START TRANSACTION
+	TxnIntentCommit                    // COMMIT / END
+	TxnIntentRollback                  // ROLLBACK / ABORT
 )
+
+// txnIntentOf reads the direction of a statement DuckDB has already typed as
+// transaction-control. Anything unrecognized counts as a commit, the reading
+// that fails loudly on an aborted transaction instead of reporting success.
+func txnIntentOf(query string) TxnIntent {
+	switch leadingKeyword(query) {
+	case "BEGIN", "START":
+		return TxnIntentBegin
+	case "ROLLBACK", "ABORT":
+		return TxnIntentRollback
+	default:
+		return TxnIntentCommit
+	}
+}
+
+// leadingKeyword returns query's first SQL keyword in upper case, past anything
+// DuckDB's parser ignores in front of it: whitespace, including the Unicode
+// spaces and zero-width characters it accepts, comments, which nest, and empty
+// statements.
+func leadingKeyword(query string) string {
+	s := query
+	for {
+		s = strings.TrimLeftFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == ';'
+		})
+		switch {
+		case strings.HasPrefix(s, "--"):
+			end := strings.IndexAny(s, "\r\n")
+			if end < 0 {
+				return ""
+			}
+			s = s[end+1:]
+		case strings.HasPrefix(s, "/*"):
+			s = skipBlockComment(s)
+		default:
+			end := strings.IndexFunc(s, func(r rune) bool {
+				return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+			})
+			if end < 0 {
+				end = len(s)
+			}
+			return strings.ToUpper(s[:end])
+		}
+	}
+}
+
+// skipBlockComment returns s past the block comment it starts with, or nothing
+// if the comment doesn't end, which DuckDB rejects as a syntax error anyway.
+func skipBlockComment(s string) string {
+	depth := 0
+	for i := 0; i+1 < len(s); i++ {
+		switch s[i : i+2] {
+		case "/*":
+			depth++
+			i++
+		case "*/":
+			depth--
+			i++
+			if depth == 0 {
+				return s[i+1:]
+			}
+		}
+	}
+	return ""
+}
 
 // statementType asks DuckDB to classify query without running any of it.
 // Returns STATEMENT_TYPE_INVALID when the statement cannot be prepared (syntax
@@ -154,10 +225,8 @@ func mutatesConnState(t duckdb.StmtType) bool {
 // so callers can enforce statement-level policy (the server uses it to reject
 // client-issued INSTALL/LOAD — both surface as STATEMENT_TYPE_LOAD).
 //
-// The "begin vs end" decision uses the first SQL keyword, which is safe
-// because DuckDB's parser has already validated the statement is in the
-// TRANSACTION category — within that category only BEGIN/START open a
-// transaction and COMMIT/ROLLBACK/ABORT/END close one.
+// The direction uses the first SQL keyword, which is safe because DuckDB's
+// parser has already validated the statement is in the TRANSACTION category.
 func (ac *ArrowConn) ClassifyStatement(ctx context.Context, query string) (TxnIntent, duckdb.StmtType) {
 	t := ac.statementType(ctx, query)
 	if mutatesConnState(t) {
@@ -166,18 +235,7 @@ func (ac *ArrowConn) ClassifyStatement(ctx context.Context, query string) (TxnIn
 	if t != duckdb.STATEMENT_TYPE_TRANSACTION {
 		return TxnIntentNone, t
 	}
-
-	fields := strings.Fields(query)
-	if len(fields) == 0 {
-		return TxnIntentNone, t
-	}
-	switch strings.ToUpper(fields[0]) {
-	case "BEGIN", "START":
-		return TxnIntentBegin, t
-	case "COMMIT", "ROLLBACK", "ABORT", "END":
-		return TxnIntentEnd, t
-	}
-	return TxnIntentNone, t
+	return txnIntentOf(query), t
 }
 
 // ClassifyTxnStatement reports the transaction intent of query without
@@ -187,17 +245,7 @@ func (ac *ArrowConn) ClassifyTxnStatement(ctx context.Context, query string) Txn
 	if ac.statementType(ctx, query) != duckdb.STATEMENT_TYPE_TRANSACTION {
 		return TxnIntentNone
 	}
-	fields := strings.Fields(query)
-	if len(fields) == 0 {
-		return TxnIntentNone
-	}
-	switch strings.ToUpper(fields[0]) {
-	case "BEGIN", "START":
-		return TxnIntentBegin
-	case "COMMIT", "ROLLBACK", "ABORT", "END":
-		return TxnIntentEnd
-	}
-	return TxnIntentNone
+	return txnIntentOf(query)
 }
 
 // IsTransactionStatement reports whether query is a transaction-control
@@ -207,8 +255,16 @@ func (ac *ArrowConn) IsTransactionStatement(ctx context.Context, query string) b
 	return ac.ClassifyTxnStatement(ctx, query) != TxnIntentNone
 }
 
-// InExplicitTransaction reports whether the connection is currently inside an
-// explicit DuckDB transaction (the kind started by BEGIN/START TRANSACTION).
+// TxnState is what the connection's current transaction, if any, will accept.
+type TxnState int
+
+const (
+	TxnStateNone    TxnState = iota // autocommit: no explicit transaction open
+	TxnStateActive                  // inside an explicit transaction
+	TxnStateAborted                 // inside one an earlier error invalidated
+)
+
+// TransactionState reports the connection's explicit-transaction state.
 //
 // Detection trick: “current_transaction_id()“ is stable across all
 // statements within a single explicit transaction, but increments for every
@@ -216,22 +272,133 @@ func (ac *ArrowConn) IsTransactionStatement(ctx context.Context, query string) b
 // transaction). Two consecutive probes that return the same id mean we're
 // inside an explicit transaction; differing ids mean autocommit.
 //
-// Used by [server.DuckFlightSQLServer.BeginTransaction] to avoid issuing a
-// BEGIN that would collide with a transaction another client layer already
-// opened (such collisions abort DuckDB's txn even when the BEGIN error is
-// otherwise swallowed). Avoids substring matching of error messages or
-// stateful tracking that could drift from DuckDB's view of the world.
-func (ac *ArrowConn) InExplicitTransaction(ctx context.Context) (bool, error) {
+// An invalidated transaction refuses the probe itself with a transaction
+// error, which is the answer rather than a failure: the client's way out is a
+// ROLLBACK, and it has to reach DuckDB. As of DuckDB 2.0.1 every error
+// invalidates: a syntax error such as `SELEC 1`, a misspelled table or column,
+// a failed cast. 2.0.0 spared syntax errors; 1.5 spared catalog and binder
+// errors too. TestInvalidationPolicy pins these down.
+//
+// Used by the server to avoid issuing a BEGIN that would collide with a
+// transaction another client layer already opened (such collisions abort
+// DuckDB's txn even when the BEGIN error is otherwise swallowed). Avoids
+// substring matching of error messages or stateful tracking that could drift
+// from DuckDB's view of the world.
+func (ac *ArrowConn) TransactionState(ctx context.Context) (TxnState, error) {
 	const q = "SELECT current_transaction_id()"
 	id1, err := scanTxnID(ctx, ac, q)
 	if err != nil {
-		return false, err
+		return txnStateFromProbeError(err)
 	}
 	id2, err := scanTxnID(ctx, ac, q)
 	if err != nil {
+		return txnStateFromProbeError(err)
+	}
+	if id1 == id2 {
+		return TxnStateActive, nil
+	}
+	return TxnStateNone, nil
+}
+
+func txnStateFromProbeError(err error) (TxnState, error) {
+	var duckErr *duckdb.Error
+	if errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeTransaction {
+		return TxnStateAborted, nil
+	}
+	return TxnStateNone, err
+}
+
+// RollbackAborted rolls back an invalidated transaction on the server's own
+// initiative and records it, so Flight handles opened before this point can tell
+// that their transaction is gone. See [ArrowConn.AbortedRollbacks].
+func (ac *ArrowConn) RollbackAborted(ctx context.Context) error {
+	if _, err := ac.ExecContext(ctx, "ROLLBACK"); err != nil {
+		return err
+	}
+	ac.abortedRollbacks.Add(1)
+	return nil
+}
+
+// AbortedRollbacks counts the calls to [ArrowConn.RollbackAborted] that
+// succeeded on this connection.
+func (ac *ArrowConn) AbortedRollbacks() uint64 { return ac.abortedRollbacks.Load() }
+
+// SchemaProbe is the statement that learns query's result schema without
+// running it: query wrapped in a subselect with LIMIT 0. Appending " LIMIT 0"
+// instead would land inside a trailing line comment, and `UPDATE … RETURNING x
+// LIMIT 0` is a valid statement that performs the update.
+func SchemaProbe(query string) string {
+	return fmt.Sprintf("SELECT * FROM (%s) AS t LIMIT 0", query)
+}
+
+// HasProbeableSchema reports whether [SchemaProbe] of query can describe its
+// result, so that running the probe cannot fail on anything but the query's
+// own error.
+//
+// Asking first matters inside a client's transaction, where a failed probe is
+// not free: since DuckDB 2.0.1 every error, a syntax error included, invalidates
+// the transaction (duckdb/duckdb#27292; 2.0.0 still spared syntax errors). Two
+// filters, neither of which can fail:
+//
+//   - The statement type. Only SELECT and STATEMENT_TYPE_MULTI can be wrapped.
+//     The rest must be ruled out by type, not by parsing the wrapper: DuckDB
+//     2.0's parser reads “(ROLLBACK)“, “(BEGIN)“ and “(VACUUM)“ as table names,
+//     so the probe would fail in the catalog, or describe a table that happens
+//     to have that name. MULTI covers dynamic PIVOT, which expands to more than
+//     one statement and wraps fine, and real multi-statement SQL, which doesn't.
+//     STATEMENT_TYPE_INVALID answers true: the statement cannot be prepared, so
+//     the probe fails with the error the client needs, and the transaction, if
+//     any, was already invalidated by classifying it.
+//   - The wrapper's syntax, checked with json_serialize_sql, which reports a
+//     parser error as a value instead of raising it. That rules out what the
+//     type lets through but cannot be wrapped: PRAGMA, typed SELECT because it is
+//     rewritten into one, a trailing semicolon, a trailing line comment, and
+//     real multi-statement SQL. Its other refusal, "Only SELECT statements can
+//     be serialized", is dynamic PIVOT, which parses.
+func (ac *ArrowConn) HasProbeableSchema(ctx context.Context, query string) bool {
+	switch ac.statementType(ctx, query) {
+	case duckdb.STATEMENT_TYPE_INVALID:
+		return true
+	case duckdb.STATEMENT_TYPE_SELECT, duckdb.STATEMENT_TYPE_MULTI:
+		// The check itself fails only where the probe can't cost anything
+		// more: on a transaction already invalidated, or a canceled ctx. The
+		// probe then reports what the client needs to know.
+		ok, err := ac.parses(ctx, SchemaProbe(query))
+		return err != nil || ok
+	default:
+		return false
+	}
+}
+
+// parses reports whether DuckDB's parser accepts query, without raising a
+// parser error on this connection.
+func (ac *ArrowConn) parses(ctx context.Context, query string) (bool, error) {
+	queryer, ok := ac.conn.(driver.QueryerContext)
+	if !ok {
+		return false, errNoQueryer
+	}
+	rows, err := queryer.QueryContext(ctx, "SELECT json_serialize_sql(?::VARCHAR)::VARCHAR",
+		[]driver.NamedValue{{Ordinal: 1, Value: query}})
+	if err != nil {
 		return false, err
 	}
-	return id1 == id2, nil
+	defer func() { _ = rows.Close() }()
+	dest := []driver.Value{nil}
+	if err := rows.Next(dest); err != nil {
+		return false, err
+	}
+	raw, ok := dest[0].(string)
+	if !ok {
+		return false, errUnexpectedSerializeType
+	}
+	var res struct {
+		Error     bool   `json:"error"`
+		ErrorType string `json:"error_type"`
+	}
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return false, fmt.Errorf("decode json_serialize_sql: %w", err)
+	}
+	return !res.Error || res.ErrorType != "parser", nil
 }
 
 func scanTxnID(ctx context.Context, ac *ArrowConn, q string) (int64, error) {
@@ -261,9 +428,10 @@ func scanTxnID(ctx context.Context, ac *ArrowConn, q string) (int64, error) {
 }
 
 var (
-	errNoQueryer  = errors.New("connection does not implement driver.QueryerContext")
-	errNoExecer   = errors.New("connection does not implement driver.ExecerContext")
-	errNoBeginner = errors.New("connection does not implement driver.ConnBeginTx")
+	errNoQueryer               = errors.New("connection does not implement driver.QueryerContext")
+	errUnexpectedSerializeType = errors.New("json_serialize_sql did not return text")
+	errNoExecer                = errors.New("connection does not implement driver.ExecerContext")
+	errNoBeginner              = errors.New("connection does not implement driver.ConnBeginTx")
 	// ErrConnectionsMissing is returned by Acquire when no connection became
 	// free in time and some cannot be opened. The cause is in the server's
 	// log, not in the error: it can name internal endpoints.

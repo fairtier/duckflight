@@ -81,7 +81,8 @@ func (s *DuckFlightSQLSuite) TestPreparedParameterSchema() {
 		{query: "SELECT i FROM described WHERE i = ?", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true, dataset: "int32"},
 		// The README's form for setInt on a DECIMAL, and why it has the + 0.
 		{query: "SELECT i FROM described WHERE d > (CAST(? AS BIGINT) + 0)", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true, dataset: "int32"},
-		{query: "SELECT i FROM described WHERE d > CAST(? AS BIGINT)", types: []arrow.DataType{arrow.BinaryTypes.String}, isQuery: true, dataset: "int32"},
+		// DuckDB 1.5 couldn't tell the type without the + 0; 2.0 can.
+		{query: "SELECT i FROM described WHERE d > CAST(? AS BIGINT)", types: []arrow.DataType{arrow.PrimitiveTypes.Int64}, isQuery: true, dataset: "int32"},
 		{query: "SELECT ?", types: []arrow.DataType{arrow.BinaryTypes.String}, isQuery: true, dataset: "utf8"},
 		// An empty text is no INTEGER, so this one is probed with NULL.
 		{query: "SELECT i FROM described WHERE ? IS NULL OR i = ?", types: []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.String}, isQuery: true, dataset: "int32"},
@@ -156,6 +157,10 @@ func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
 	// Larger than the column's type is legal to compare with.
 	s.Equal("1;2", one("SELECT i FROM bound WHERE i < ?", `[{"1": 5000000000}]`))
 	s.Equal("1", one("SELECT i FROM bound WHERE f = ?", `[{"1": 0.1}]`))
+	// A whole number against a DECIMAL, in the README's form and without its + 0.
+	s.Equal("1", one("SELECT i FROM bound WHERE big > (CAST(? AS BIGINT) + 0)", `[{"1": 0}]`))
+	s.Equal("1", one("SELECT i FROM bound WHERE big > CAST(? AS BIGINT)", `[{"1": 0}]`))
+	s.Equal("1;2", one("SELECT i FROM bound WHERE big > CAST(? AS BIGINT)", `[{"1": -1}]`))
 
 	s.ErrorContains(insert(`[{"1": 5000000000}]`), "out of range")
 	s.Equal(codes.InvalidArgument, status.Code(insert(`[{"3": -1}]`)))

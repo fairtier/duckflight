@@ -129,6 +129,12 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 		// grows with every large query, hundreds of MiB past memory_limit,
 		// until the container is killed.
 		{"set allocator_background_threads", "SET allocator_background_threads = true"},
+		// DuckDB 2.0 trusts a Parquet file's min/max to bound every FLOAT and
+		// DOUBLE value unless the file says otherwise with a nan_count, which
+		// the writers our tables come from (pyarrow under dlt and pyiceberg,
+		// DuckDB 1.5) don't write. Their min/max leave NaN out, so `x > 100`,
+		// `x = 'NaN'` and even `isnan(x)` skipped the row groups holding one.
+		{"set parquet_can_have_nan", "SET GLOBAL parquet_can_have_nan = true"},
 	}
 
 	if cfg.ExtensionDir != "" {

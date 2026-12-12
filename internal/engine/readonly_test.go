@@ -205,9 +205,16 @@ func TestReadOnlyAllowedDirectoriesDefault(t *testing.T) {
 		want []string
 	}{
 		{config.Config{ReadOnly: &config.ReadOnlyConfig{}}, nil},
-		{config.Config{IcebergEndpoint: "http://c", ReadOnly: &config.ReadOnlyConfig{}}, []string{"s3://"}},
-		{config.Config{IcebergEndpoint: "http://c", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{}}}, []string{}},
-		{config.Config{IcebergEndpoint: "http://c", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}}}, []string{"s3://wh/"}},
+		{config.Config{ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"/data/"}}}, []string{"/data/"}},
+		// The catalog is always reachable: DuckDB 2.0.1 checks its HTTP
+		// requests against the allowlist too.
+		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{}}, []string{"s3://", "http://c/catalog/"}},
+		{config.Config{IcebergEndpoint: "http://c/catalog/", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{}}}, []string{"http://c/catalog/"}},
+		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}}}, []string{"s3://wh/", "http://c/catalog/"}},
+		{config.Config{
+			IcebergEndpoint: "http://c/catalog", IcebergClientID: "id", IcebergOAuth2URI: "https://idp/token",
+			ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}},
+		}, []string{"s3://wh/", "http://c/catalog/", "https://idp/token"}},
 	}
 	for i, tc := range cases {
 		got := readOnlyAllowedDirectories(&tc.cfg)

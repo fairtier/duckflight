@@ -49,7 +49,7 @@ The `duckdb_arrow` build tag is required to enable the Arrow interface in go-duc
 docker build -t duckflight .
 ```
 
-The Docker image pre-downloads DuckDB extensions at build time into `/extensions` (JSON, Parquet and ICU are already built into the `duckdb-go` binary). No extension downloads happen at runtime — the image works in air-gapped environments. The DuckDB version is derived automatically from the `duckdb-go` module in `go.mod`.
+The Docker image pre-downloads DuckDB extensions at build time into `/extensions` (JSON, Parquet and ICU are already built into the `duckdb-go` binary). No extension downloads happen at runtime — the image works in air-gapped environments. The DuckDB version is derived automatically from the `duckdb-go-bindings` module pinned in `go.mod`.
 
 The extension set is build-arg configurable without forking the Dockerfile:
 
@@ -129,7 +129,7 @@ All configuration is via environment variables:
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
 | `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
-| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all |
+| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint (and `ICEBERG_OAUTH2_URI`, if set) is always added |
 | `TEMP_DIRECTORY`        |                 | DuckDB `temp_directory`. Without it an in-memory engine errors on larger-than-memory operations instead of spilling to disk |
 | `TEMP_DIRECTORY_MAX_MIB` |              | Most that queries may spill to `TEMP_DIRECTORY`, in MiB. A query that needs more fails and the server keeps running. Set it below the size of the volume. With read-only sessions on, that instance gets a quarter of it. Default: 90% of the free disk |
 | `LOG_LEVEL`             | `INFO`          | Log level: DEBUG, INFO, WARN, ERROR. `DEBUG` also puts SQL text on logs and spans                                      |
@@ -240,6 +240,13 @@ always has a transaction open, so close connections you no longer use. A call
 that finds every connection held by such clients waits up to 30 seconds and then
 fails with a message that says why.
 
+Since DuckDB 2.0, a statement that fails invalidates an open explicit
+transaction, whatever the error: a misspelled table or column, a failed cast, or
+a syntax error such as `SELEC 1`. Later statements then fail with gRPC
+`FAILED_PRECONDITION` until a `ROLLBACK`. A `COMMIT` of such a transaction rolls it back and returns `ABORTED`,
+because nothing was committed, and the Flight transaction handles that were part
+of it answer the same from then on.
+
 **OIDC** (`OIDC_ISSUER`) — clients fetch JWTs directly from your IdP; the server validates against its JWKS. ADBC's FlightSQL driver handles the OAuth2 flow including refresh:
 
 ```bash
@@ -297,16 +304,15 @@ UPDATE orders SET price = COALESCE(price, (CAST(? AS BIGINT) + 0));
 
 Some shorter ways fail, or give a wrong result without an error:
 
-- **`CAST(? AS BIGINT)` without the `+ 0`:** DuckDB casts it twice, can't tell its
-  type, and `setInt` is refused.
 - **A cast to fewer decimals than the column has:** `COALESCE(amount, CAST(… AS
   DECIMAL(38,9)))` cuts a `DECIMAL(38,18)` column to 9 decimals.
 - **`setString` without the cast:** in `(? IS NULL OR price = ?)`, DuckDB rounds the
   text to the column's type first, so `12.501` finds 12.50. If the value can have
   more decimals than the column, cast to a type that has them too. In
   `balance + ?`, DuckDB computes in `DOUBLE`.
-- **`toString()` instead of `toPlainString()`:** it can write `6E-13`, which DuckDB
-  turns into 0.000000001 instead of 0.
+- **A number with an exponent, such as `toString()` instead of `toPlainString()`
+  writes:** DuckDB doesn't round all of them exactly. `9.99999999949E-1` becomes
+  1.000000000 instead of 0.999999999.
 - **`CAST(? AS DOUBLE)`:** a `DOUBLE` holds about 15 digits and turns the whole
   expression into `DOUBLE`. A comparison can match other long decimals, and an
   `UPDATE` with `COALESCE(amount, CAST(? AS DOUBLE))` changes `amount` itself.
@@ -424,10 +430,11 @@ files and `http(s)://` URLs; any S3 path outside `allowed_directories`;
   the network or state is admitted by the denylist until it is named there
   (the engine confinement still applies to it).
 
-**Known gaps.** The Iceberg REST catalog's HTTP traffic is not subject to
-`allowed_directories` (it does not go through DuckDB's file system), which is
-why Iceberg keeps working; a read-only caller can make the instance send
-catalog lookups for any table name, but only to the configured catalog. The
+**Known gaps.** The Iceberg catalog endpoint is always in
+`allowed_directories` (since DuckDB 2.0.1 its HTTP requests are checked there
+too), which is why Iceberg keeps working; a read-only caller can make the
+instance send catalog lookups for any table name, but only to the configured
+catalog. The
 DuckDB-specific `PIVOT t ON … USING …` *statement* is refused (the parser
 check cannot serialize it); the SQL-standard `FROM t PIVOT (… FOR … IN …)`
 and `UNPIVOT` work. OAuth2-authenticated catalogs were not exercised by the

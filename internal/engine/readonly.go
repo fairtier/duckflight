@@ -5,6 +5,7 @@ package engine
 import (
 	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -92,14 +93,25 @@ func NewReadOnlyEngine(cfg *config.Config) (*Engine, error) {
 // readOnlyAllowedDirectories resolves the configured allowlist, defaulting to
 // every S3 path when an Iceberg catalog is configured: the catalog names the
 // table locations, and they are not known before the first scan.
+//
+// The catalog itself is always added. Since DuckDB 2.0.1 (#28684) the REST
+// catalog's HTTP requests are checked against allowed_directories like any
+// file, so without it the lockdown cut the instance off from the lake. It adds
+// no reach the instance didn't have on 1.5, where that traffic was exempt: the
+// configured catalog and its token endpoint, nothing else.
 func readOnlyAllowedDirectories(cfg *config.Config) []string {
-	if cfg.ReadOnly.AllowedDirectories != nil {
-		return cfg.ReadOnly.AllowedDirectories
+	dirs := cfg.ReadOnly.AllowedDirectories
+	if dirs == nil && cfg.IcebergEndpoint != "" {
+		dirs = []string{"s3://"}
 	}
-	if cfg.IcebergEndpoint != "" {
-		return []string{"s3://"}
+	if cfg.IcebergEndpoint == "" {
+		return dirs
 	}
-	return nil
+	dirs = append(slices.Clip(dirs), strings.TrimSuffix(cfg.IcebergEndpoint, "/")+"/")
+	if cfg.IcebergClientID != "" && cfg.IcebergOAuth2URI != "" {
+		dirs = append(dirs, cfg.IcebergOAuth2URI)
+	}
+	return dirs
 }
 
 // hardenSQL is the one-way lockdown of the read-only instance. Order matters:

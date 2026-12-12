@@ -76,8 +76,12 @@ func queryError(prefix string, err error) error {
 // Returns true when the statement should be skipped; otherwise the caller
 // should execute it normally. All classification uses DuckDB's own parser
 // ([engine.ArrowConn.ClassifyStatement]) and an explicit transaction-state
-// probe ([engine.ArrowConn.InExplicitTransaction]); no SQL-string or
-// error-message substring matching is involved.
+// probe ([engine.ArrowConn.TransactionState]); no error-message matching is
+// involved.
+//
+// On an invalidated transaction only ROLLBACK runs. A COMMIT is answered by
+// [rollbackAbortedCommit], and anything else that would otherwise pass unseen
+// (BEGIN, or a script, which may hide a COMMIT) is refused.
 //
 // txnID is the Flight transaction the statement runs in, if any. A lone BEGIN
 // outside both a transaction and a session is refused: its connection is gone
@@ -96,7 +100,7 @@ func (s *DuckFlightSQLServer) shouldSkipTxnControl(ctx context.Context, ac *engi
 	if err := s.rejectExtensionStatements(query, stmtType); err != nil {
 		return false, err
 	}
-	if intent == engine.TxnIntentNone {
+	if intent == engine.TxnIntentNone && stmtType != duckdb.STATEMENT_TYPE_MULTI {
 		return false, nil
 	}
 	if intent == engine.TxnIntentBegin && txnID == "" {
@@ -104,15 +108,25 @@ func (s *DuckFlightSQLServer) shouldSkipTxnControl(ctx context.Context, ac *engi
 			return false, errBeginWithoutSession
 		}
 	}
-	inTxn, err := ac.InExplicitTransaction(ctx)
+	state, err := ac.TransactionState(ctx)
 	if err != nil {
 		return false, status.Errorf(codes.Internal, "failed to probe transaction state: %s", err)
 	}
+	if state == engine.TxnStateAborted {
+		switch intent {
+		case engine.TxnIntentRollback:
+			return false, nil
+		case engine.TxnIntentCommit:
+			return false, rollbackAbortedCommit(ctx, ac)
+		default:
+			return false, errTxnAborted
+		}
+	}
 	switch intent {
 	case engine.TxnIntentBegin:
-		return inTxn, nil // BEGIN inside a txn → skip
-	case engine.TxnIntentEnd:
-		return !inTxn, nil // COMMIT/ROLLBACK outside a txn → skip
+		return state == engine.TxnStateActive, nil // BEGIN inside a txn → skip
+	case engine.TxnIntentCommit, engine.TxnIntentRollback:
+		return state == engine.TxnStateNone, nil // COMMIT/ROLLBACK outside a txn → skip
 	}
 	return false, nil
 }
@@ -181,6 +195,60 @@ func (s *DuckFlightSQLServer) checkWrappedProbe(ctx context.Context, ac *engine.
 	return s.rejectExtensionStatements(wrapped, stmtType)
 }
 
+var (
+	// errTxnAborted: the transaction is still open and the client must end it.
+	errTxnAborted = status.Error(codes.FailedPrecondition,
+		"current transaction is aborted by an earlier error; ROLLBACK first")
+	// errTxnRolledBack: the transaction is over and its writes are gone.
+	errTxnRolledBack = status.Error(codes.Aborted,
+		"transaction was aborted by an earlier error and has been rolled back; nothing was committed")
+)
+
+// rollbackAbortedCommit answers a COMMIT of an invalidated transaction. DuckDB
+// accepts that COMMIT without error and discards the writes, so passing it
+// through would tell the client its data was committed when none of it was.
+// The transaction still ends, as the client asked; a ROLLBACK that follows is
+// then a skipped no-op.
+func rollbackAbortedCommit(ctx context.Context, ac *engine.ArrowConn) error {
+	if err := ac.RollbackAborted(ctx); err != nil {
+		return status.Errorf(codes.Internal, "failed to roll back aborted transaction: %s", err)
+	}
+	return errTxnRolledBack
+}
+
+// statementErrorCode maps the failure of a client statement. Everything that
+// fails because the transaction is already invalidated gets one code on every
+// path, FailedPrecondition, as the client's next step is the same on all of
+// them: ROLLBACK. Otherwise it returns fallback, so a commit-time constraint
+// conflict, which leaves no transaction behind, keeps its code.
+func statementErrorCode(ctx context.Context, ac *engine.ArrowConn, err error, fallback codes.Code) codes.Code {
+	if failedOnAbortedTxn(ctx, ac, err) {
+		return codes.FailedPrecondition
+	}
+	return fallback
+}
+
+// failedOnAbortedTxn reports whether err is DuckDB refusing a statement because
+// the transaction on ac was already invalidated by an earlier error.
+func failedOnAbortedTxn(ctx context.Context, ac *engine.ArrowConn, err error) bool {
+	var duckErr *duckdb.Error
+	if !errors.As(err, &duckErr) || duckErr.Type != duckdb.ErrorTypeTransaction {
+		return false
+	}
+	state, probeErr := ac.TransactionState(ctx)
+	return probeErr == nil && state == engine.TxnStateAborted
+}
+
+// clientQueryError is [queryError] for a client statement that ran on ac, with
+// the same FailedPrecondition as [statementErrorCode] when it failed only
+// because the transaction was already invalidated.
+func clientQueryError(ctx context.Context, ac *engine.ArrowConn, prefix string, err error) error {
+	if failedOnAbortedTxn(ctx, ac, err) {
+		return status.Errorf(codes.FailedPrecondition, "%s: %s", prefix, err)
+	}
+	return queryError(prefix, err)
+}
+
 func genHandle() []byte {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -245,7 +313,18 @@ func (s *DuckFlightSQLServer) acquireConn(ctx context.Context, txnID string) (*e
 		// Locks either the session (for session-bound transactions) or the
 		// transaction's own mutex, so two RPCs carrying the same transaction
 		// id can never touch the DuckDB connection concurrently.
-		return val.(*txnState).acquire(ctx)
+		ts := val.(*txnState)
+		ac, release, err := ts.acquire(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Running this on the connection would autocommit it, outside the
+		// transaction the client believes it is in.
+		if ts.rolledBackOn(ac) {
+			release()
+			return nil, nil, errTxnRolledBack
+		}
+		return ac, release, nil
 	}
 
 	if sid := auth.SessionIDFromContext(ctx); sid != "" {
@@ -416,7 +495,7 @@ func (s *DuckFlightSQLServer) DoGetStatement(
 			queryCountAdd(ctx, "timeout")
 			return nil, nil, status.Error(codes.DeadlineExceeded, "query exceeded time limit")
 		}
-		return nil, nil, queryError("query execution error", err)
+		return nil, nil, clientQueryError(ctx, ac, "query execution error", err)
 	}
 	execSpan.End()
 
@@ -529,7 +608,7 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementUpdate(
 
 	n, err := ac.ExecContext(ctx, query)
 	if err != nil {
-		return 0, otelutil.Failed(span, status.Errorf(codes.Internal, "update error: %s", err))
+		return 0, otelutil.Failed(span, status.Errorf(statementErrorCode(ctx, ac, err, codes.Internal), "update error: %s", err))
 	}
 	span.SetAttributes(attribute.Int64(attrRows, n))
 	rowsAffectedAdd(ctx, opUpdate, n)
@@ -545,7 +624,7 @@ func (s *DuckFlightSQLServer) GetSchemaStatement(
 	query := cmd.GetQuery()
 	// What the probe runs is the wrapped text, so that is what the policy
 	// sees: SQL crafted to close the subselect turns the probe into a script.
-	probe := fmt.Sprintf("SELECT * FROM (%s) AS t LIMIT 0", query)
+	probe := engine.SchemaProbe(query)
 	if err := s.checkReadOnlySQL(ctx, probe); err != nil {
 		return nil, err
 	}
@@ -566,13 +645,18 @@ func (s *DuckFlightSQLServer) GetSchemaStatement(
 	))
 	defer span.End()
 
+	if !ac.HasProbeableSchema(ctx, query) {
+		return nil, otelutil.Failed(span, status.Error(codes.InvalidArgument,
+			"statement has no result schema: only queries can be described"))
+	}
+
 	// Execute with LIMIT 0 to get schema without results.
 	if err := s.checkWrappedProbe(ctx, ac, probe); err != nil {
 		return nil, otelutil.Failed(span, err)
 	}
 	rdr, err := ac.Arrow.QueryContext(ctx, probe)
 	if err != nil {
-		return nil, otelutil.Failed(span, queryError("query error", err))
+		return nil, otelutil.Failed(span, clientQueryError(ctx, ac, "query error", err))
 	}
 	defer rdr.Release()
 

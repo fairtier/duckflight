@@ -119,6 +119,7 @@ readOnly:
   # Paths the read-only instance may open (DuckDB allowed_directories). Must
   # cover the warehouse location. Empty list = the default, "s3://" (any
   # bucket the S3 credential can read); narrow it, e.g. ["s3://warehouse/"].
+  # The Iceberg catalog endpoint is always added.
   allowedDirectories: []
   # Also allow the bucket whose name is in this Secret, as s3://<bucket>/. For
   # deployments that only know the bucket at run time. Without the Secret, read-only queries on
