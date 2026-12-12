@@ -12,7 +12,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/apache/arrow-go/v18/arrow/util"
 	bindings "github.com/duckdb/duckdb-go-bindings"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/duckdb/duckdb-go/v2/mapping"
@@ -79,8 +78,8 @@ func (ac *ArrowConn) Ingest(ctx context.Context, schema *arrow.Schema, stmt stri
 	return written, err
 }
 
-// IngestFlushBytes caps the Arrow bytes [ArrowConn.Ingest] gathers before
-// it runs its statement. DuckDB's appender keeps them in memory its
+// IngestFlushBytes caps the bytes [ArrowConn.Ingest] gathers before it runs
+// its statement, counted as the rows expand (see expandedSize). DuckDB's appender keeps them in memory its
 // memory_limit does not count and can't spill, so wide rows must not wait
 // for IngestFlushRows.
 const IngestFlushBytes = 64 << 20
@@ -150,7 +149,7 @@ type ingester struct {
 	schema   bindings.ArrowConvertedSchema
 	appender bindings.Appender
 	// pending counts rows appended since the statement last ran, and
-	// pendingBytes their approximate Arrow size.
+	// pendingBytes their size once expanded (see expandedSize).
 	pending      int64
 	pendingBytes int64
 }
@@ -211,18 +210,12 @@ func destroyLogicalTypes(types []bindings.LogicalType) {
 // [IngestFlushBytes] bytes have gathered.
 func (in *ingester) append(ctx context.Context, rec arrow.RecordBatch, written *int64) error {
 	size := int64(duckdb.GetDataChunkCapacity())
-	// The appender holds its rows outside DuckDB's memory limit, so they
-	// are counted in bytes as well. A slice shares its batch's buffers, so
-	// each is charged its share of the batch's size.
-	var bytesPerRow float64
-	if rec.NumRows() > 0 {
-		bytesPerRow = float64(util.TotalRecordSize(rec)) / float64(rec.NumRows())
-	}
 	for off := int64(0); off < rec.NumRows(); off += size {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		slice := rec.NewSlice(off, min(off+size, rec.NumRows()))
+		bytes := expandedSize(slice)
 		chunk, ed := bindings.DataChunkFromArrow(in.conn, slice, in.schema)
 		slice.Release()
 		if err := takeError(&ed); err != nil {
@@ -236,7 +229,7 @@ func (in *ingester) append(ctx context.Context, rec arrow.RecordBatch, written *
 			return appenderError(in.appender)
 		}
 		in.pending += n
-		in.pendingBytes += int64(bytesPerRow * float64(n))
+		in.pendingBytes += bytes
 		if in.pending >= IngestFlushRows || in.pendingBytes >= IngestFlushBytes {
 			if err := in.flush(ctx, written); err != nil {
 				return err
@@ -288,10 +281,12 @@ func (in *ingester) interruptible(ctx context.Context, fn func() bindings.State)
 			}
 		}
 	}()
-	state := fn()
-	close(done)
-	<-watched
-	return state
+	// Deferred, so a panic in fn still stops the goroutine interrupting.
+	defer func() {
+		close(done)
+		<-watched
+	}()
+	return fn()
 }
 
 const interruptRepeat = 500 * time.Millisecond
@@ -328,4 +323,61 @@ func appenderError(a bindings.Appender) error {
 		}
 	}
 	return errIngestAppender
+}
+
+// valueOverhead is what DuckDB spends on a value before its data: a VARCHAR
+// is a 16-byte string_t, and the vectors carry validity besides.
+const valueOverhead = 16
+
+// expandedSize estimates the memory rec takes once DuckDB holds it, value
+// by value. Arrow's own buffer sizes would undercount it badly: a dictionary
+// (a pandas categorical) or a run-end encoded column stores a value once for
+// many rows, and string views can share their data, but the appender keeps
+// every row's value in full.
+func expandedSize(rec arrow.RecordBatch) int64 {
+	var total int64
+	for _, col := range rec.Columns() {
+		for i := range col.Len() {
+			total += valueOverhead + valueSize(col, i)
+		}
+	}
+	return total
+}
+
+// valueSize is the data of the value at i, not counting valueOverhead.
+func valueSize(a arrow.Array, i int) int64 {
+	if a.IsNull(i) {
+		return 0
+	}
+	switch a := a.(type) {
+	case *array.Dictionary:
+		return valueSize(a.Dictionary(), a.GetValueIndex(i))
+	case *array.RunEndEncoded:
+		return valueSize(a.Values(), a.GetPhysicalIndex(i))
+	case array.StringLike:
+		return int64(a.ValueLen(i))
+	case *array.Binary:
+		return int64(a.ValueLen(i))
+	case *array.LargeBinary:
+		return int64(a.ValueLen(i))
+	case *array.BinaryView:
+		return int64(a.ValueLen(i))
+	case array.ListLike:
+		start, end := a.ValueOffsets(i)
+		var n int64
+		for j := start; j < end; j++ {
+			n += valueOverhead + valueSize(a.ListValues(), int(j))
+		}
+		return n
+	case *array.Struct:
+		var n int64
+		for f := range a.NumField() {
+			n += valueOverhead + valueSize(a.Field(f), i)
+		}
+		return n
+	}
+	if fw, ok := a.DataType().(arrow.FixedWidthDataType); ok {
+		return int64(max(fw.BitWidth()/8, 1))
+	}
+	return valueOverhead
 }

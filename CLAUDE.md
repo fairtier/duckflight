@@ -261,7 +261,9 @@ own conversion of the Arrow schema, spelled out by `typename.go`;
 `TestColumnDefsMatchDuckDB` holds them equal to `CREATE TABLE … AS` over the
 view. The statement runs about every `IngestFlushRows` (102,400) rows, below
 DuckDB's own appender flush size so the returned count stays exact, or
-`IngestFlushBytes` (64 MiB of Arrow data), whichever comes first, and once at
+`IngestFlushBytes` (64 MiB, counted value by value as DuckDB holds the rows:
+Arrow's buffer sizes undercount dictionaries, run-end encoding and shared
+string views), whichever comes first, and once at
 the end — one Iceberg commit per run, not per Arrow batch. The byte cap is not
 optional: the appender's rows live in DuckDB's default allocator, outside
 `memory_limit` and unable to spill, so a row cap alone let wide rows grow the

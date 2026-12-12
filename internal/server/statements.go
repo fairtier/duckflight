@@ -836,11 +836,15 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 		return 0, status.Error(codes.InvalidArgument, "ingest stream has no schema")
 	}
 
-	// The columns are worked out first, so a schema DuckDB can't read
-	// fails before REPLACE has dropped anything.
-	cols, err := ac.ColumnDefs(schema)
-	if err != nil {
-		return 0, ingestError(err)
+	create := opts.GetIfNotExist() == flightsql.TableDefinitionOptionsTableNotExistOptionCreate
+	var cols string
+	if create {
+		// Worked out before REPLACE drops the table, so a schema DuckDB
+		// can't read leaves it alone. (A CREATE that fails afterwards, a
+		// type the catalog refuses for one, still finds it dropped.)
+		if cols, err = ac.ColumnDefs(schema); err != nil {
+			return 0, ingestError(err)
+		}
 	}
 
 	// Handle REPLACE: drop the existing table so it gets re-created from the stream schema.
@@ -850,7 +854,7 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 		}
 	}
 
-	if opts.GetIfNotExist() == flightsql.TableDefinitionOptionsTableNotExistOptionCreate {
+	if create {
 		if _, err := ac.ExecContext(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", target, cols)); err != nil {
 			return 0, queryError("ingest error", err)
 		}

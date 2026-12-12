@@ -333,3 +333,46 @@ func TestIngestCanceledWhileRunning(t *testing.T) {
 		t.Errorf("%s rows written, want 0", got[0])
 	}
 }
+
+// TestIngestFlushesOnDictionaryBytes: a dictionary column (a pandas
+// categorical) is charged as the values its rows expand to, not as its
+// small Arrow buffers, so it can't hold the appender's rows past the cap.
+func TestIngestFlushesOnDictionaryBytes(t *testing.T) {
+	eng := newTestEngine(t)
+	ac := acquire(t, eng)
+	ctx := context.Background()
+	if _, err := ac.ExecContext(ctx, "CREATE TABLE cat (s VARCHAR NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	dictType := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}
+	schema := arrow.NewSchema([]arrow.Field{{Name: "s", Type: dictType, Nullable: true}}, nil)
+	entry := strings.Repeat("c", 16<<10)
+	// Four batches of 2000 rows, every row the one 16 KiB entry: about
+	// 31 MiB each once expanded, a few KiB each in Arrow.
+	const perBatch, nBatches = 2000, 4
+	var recs []arrow.RecordBatch
+	for i := range nBatches {
+		b := array.NewDictionaryBuilder(memory.DefaultAllocator, dictType).(*array.BinaryDictionaryBuilder)
+		for range perBatch {
+			if err := b.AppendString(entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == nBatches-1 {
+			b.AppendNull()
+		}
+		col := b.NewArray()
+		b.Release()
+		rec := array.NewRecordBatch(schema, []arrow.Array{col}, int64(col.Len()))
+		col.Release()
+		defer rec.Release()
+		recs = append(recs, rec)
+	}
+	n, err := ac.Ingest(ctx, schema, "INSERT INTO cat SELECT * FROM "+IngestRows, batches(recs...))
+	if err == nil {
+		t.Fatal("Ingest succeeded, want the NOT NULL violation of the last run")
+	}
+	if n <= 0 {
+		t.Fatalf("Ingest wrote no rows before failing (%v): the dictionary slipped past the byte cap", err)
+	}
+}

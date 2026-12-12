@@ -354,8 +354,9 @@ with conn.cursor() as cur:
   creates it. DuckDB reads no Arrow half floats (`float16`).
 - `mode="replace"` drops the table and creates it again. `mode="create"`
   appends to a table that already exists instead of failing.
-- The rows are written about every 102,400 rows or 64 MiB, whichever comes
-  first, and once at the end, so a large ingest into an Iceberg table makes
+- The rows are written about every 102,400 rows or 64 MiB (counted as the
+  values DuckDB holds, so a dictionary column counts in full), whichever
+  comes first, and once at the end, so a large ingest into an Iceberg table makes
   one commit for each of those, not one per Arrow batch. A problem with the
   target, such as a missing table or a wrong number of columns, is reported
   at the first write, not at the first batch. In autocommit, rows written
