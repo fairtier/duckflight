@@ -129,7 +129,7 @@ All configuration is via environment variables:
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
 | `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
-| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint (and `ICEBERG_OAUTH2_URI`, if set) is always added |
+| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` (if set) as an exact URL in `allowed_paths` |
 | `TEMP_DIRECTORY`        |                 | DuckDB `temp_directory`. Without it an in-memory engine errors on larger-than-memory operations instead of spilling to disk |
 | `TEMP_DIRECTORY_MAX_MIB` |              | Most that queries may spill to `TEMP_DIRECTORY`, in MiB. A query that needs more fails and the server keeps running. Set it below the size of the volume. With read-only sessions on, that instance gets a quarter of it. Default: 90% of the free disk |
 | `LOG_LEVEL`             | `INFO`          | Log level: DEBUG, INFO, WARN, ERROR. `DEBUG` also puts SQL text on logs and spans                                      |
@@ -363,8 +363,8 @@ A read-only request:
 1. is served by a **second DuckDB instance** with its own pool, sessions and
    memory limit. It boots like the main one (extensions, secrets, the Iceberg
    catalog — attached `READ_ONLY`) and then, before serving anything, sets
-   `allowed_directories` (`READ_ONLY_ALLOWED_DIRECTORIES`),
-   `enable_external_access = false` and `lock_configuration = true`. These
+   `allowed_directories` (`READ_ONLY_ALLOWED_DIRECTORIES`), `allowed_paths`
+   (the OAuth2 token URL, if set), `enable_external_access = false` and `lock_configuration = true`. These
    settings are instance-wide and one-way in DuckDB, which is why it is a
    separate instance rather than a pool on the main one;
 2. has every statement checked by **DuckDB's own parser** before it reaches
@@ -432,14 +432,21 @@ files and `http(s)://` URLs; any S3 path outside `allowed_directories`;
 
 **Known gaps.** The Iceberg catalog endpoint is always in
 `allowed_directories` (since DuckDB 2.0.1 its HTTP requests are checked there
-too), which is why Iceberg keeps working; a read-only caller can make the
-instance send catalog lookups for any table name, but only to the configured
-catalog. The
-DuckDB-specific `PIVOT t ON … USING …` *statement* is refused (the parser
+too), which is why Iceberg keeps working. That admits more than the catalog API:
+`iceberg_metadata` and `iceberg_snapshots` take a path as well as a table, so a
+read-only caller can make the instance send requests to any URL under the
+endpoint, without the catalog's token. With no path in `ICEBERG_ENDPOINT` that
+is the whole host, e.g. Lakekeeper's `/management` API; give the endpoint its
+path (`…/catalog`) and keep management endpoints from answering anonymous
+requests. An explicit `ICEBERG_OAUTH2_URI` is admitted as that one URL
+(`allowed_paths`): DuckDB appends `/` to every `allowed_directories` entry, which
+would refuse the token URL itself and fail every lake query from the first token
+refresh on. `TestReadOnlyTokenRefreshAfterLockdown` fetches a token after the
+lockdown; a real expiry against an OAuth2-authenticated catalog is not exercised
+(Lakekeeper runs without auth in the integration tests).
+The DuckDB-specific `PIVOT t ON … USING …` *statement* is refused (the parser
 check cannot serialize it); the SQL-standard `FROM t PIVOT (… FOR … IN …)`
-and `UNPIVOT` work. OAuth2-authenticated catalogs were not exercised by the
-integration tests (Lakekeeper runs without auth there), so token refresh after
-the lockdown is untested.
+and `UNPIVOT` work.
 Settings tried and rejected: `disabled_filesystems = 'LocalFileSystem'` is
 global and breaks spilling to `temp_directory`; `enable_external_access =
 false` at open time (DSN) prevents loading the Iceberg extensions at all.
@@ -497,23 +504,43 @@ Iceberg applies a position delete only to data files of its own partitioning,
 which DuckDB 2.0 does, so those deletes stop applying. No error is raised: the
 rows read as live. Tables that were never repartitioned are not affected.
 
-Two scripts in [`scripts/`](scripts/) find them. Each checks one table: replace
-`lake.default.my_table` and send the whole file as one statement, with a
-read-write credential (read-only sessions refuse `SET VARIABLE` and the file
-readers). Both run on DuckDB 1.5 and 2.0, so they can be run before the upgrade.
+**Run the checks before upgrading.** The rows come back the moment a reader on
+DuckDB 2.0 serves the table. Run the checks with DuckDB 1.5 before moving a
+deployment to 2.0, and repair as soon as it has moved. A writer still on DuckDB
+1.5 that deletes rows (dbt models run through DuckDB 1.5, say) keeps creating affected deletes until it moves to 2.0 too, so check
+again once the last one has.
+
+Three scripts in [`scripts/`](scripts/) handle one table each. Set the table
+name in the file (the repair script names it twice) and send the whole file as
+one statement, with a read-write credential (read-only sessions refuse `SET
+VARIABLE`, `query()` and the file readers). All three read the table's current
+snapshot.
 
 1. [`partition-specs-in-use.sql`](scripts/partition-specs-in-use.sql) is the
-   cheap first filter. It reads only the current snapshot's manifest list. A
-   table can be affected only if it uses more than one `partition_spec_id` and
-   has a delete manifest (`check_further` is true).
+   cheap first filter. It reads only the manifest list. A table can be affected
+   only if it uses more than one `partition_spec_id` and has a delete manifest
+   (`check_further` is true). Runs on DuckDB 1.5 and 2.0.
 2. [`detect-partition-evolved-deletes.sql`](scripts/detect-partition-evolved-deletes.sql)
-   counts the affected rows. It reads the delete files and matches each delete
-   record against the data file it names. `rows_that_come_back` is the number of
-   deleted rows that DuckDB 2.0 shows again.
+   lists the rows that come back, one per stale delete record: the data file and
+   the row's position in it, the delete file, and the two specs that don't
+   match. Runs on DuckDB 1.5 and 2.0. On 2.0 it also shows `live_now` (the row
+   is served again) and `row_values` (the row as served). On 1.5 the rows are
+   still hidden, so `live_now` is false there and `row_values` empty. An empty
+   result means the table is not affected.
+3. [`repair-partition-evolved-deletes.sql`](scripts/repair-partition-evolved-deletes.sql)
+   deletes exactly the listed rows, by data file and position, through DuckDB
+   2.0. The new delete records are filed under the data file's own
+   partitioning, and readers on DuckDB 1.5 and 2.0 then agree. A row written
+   after the original `DELETE` is in another data file and cannot match.
+   Running the script again deletes nothing, and on DuckDB 1.5 it deletes
+   nothing at all. Afterwards the detect script still lists the rows, because
+   the stale 1.5 records stay in the table, but with `live_now` false.
 
-**Repair:** after the upgrade, run the same `DELETE` again through DuckFlight on
-DuckDB 2.0. DuckDB 2.0 records the delete under the data file's own
-partitioning, and readers on DuckDB 1.5 and 2.0 then agree.
+Re-running the original `DELETE` statement instead is correct only if its
+predicate still matches exactly the rows the detect script lists, and nothing
+written since. On a live table that is rarely certain, and when dbt or dlt
+generated the `DELETE`, the predicate is usually not known. Use the repair
+script.
 
 Limits:
 
@@ -521,12 +548,10 @@ Limits:
   manifest list and delete files with `read_avro` and `read_parquet`, which were
   checked against a static S3 key (`S3_*`). Whether the catalog's vended
   credentials reach those paths has not been checked.
-- **A repaired table still counts.** The stale 1.5 delete records stay in the
-  table after the repair, so the script keeps reporting them. Check the result
-  with a `SELECT` of the deleted rows instead.
 - **Other readers can still disagree.** After the repair, pyiceberg 0.12.0
-  still returned some of the deleted rows in our test. It applies the 1.5
-  deletes differently again. Check every reader of the table, not only DuckDB.
+  still returned rows that DuckDB 1.5 had deleted in our test, including rows
+  whose delete was filed under the right partitioning, which the scripts don't
+  list. Check every reader of the table, not only DuckDB.
 
 A related case, without a repair: on a table whose partitioning was removed
 entirely (`ALTER TABLE … RESET PARTITIONED BY`) and that then got more rows,

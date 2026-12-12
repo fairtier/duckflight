@@ -74,7 +74,8 @@ type ReadOnlyConfig struct {
 	// it, so it must cover the warehouse location. nil means ["s3://"] when
 	// an Iceberg catalog is configured and nothing otherwise; narrow it to
 	// the warehouse bucket (e.g. "s3://warehouse/") where possible. The
-	// Iceberg catalog endpoint and OAuth2 token URI are added to it always.
+	// Iceberg catalog endpoint is always added to it, and the OAuth2 token
+	// URI, if set, to allowed_paths as that exact URL.
 	AllowedDirectories []string
 }
 

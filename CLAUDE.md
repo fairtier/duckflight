@@ -140,10 +140,15 @@ its own plane. No read-only setting ⇒ no second instance and no behavior
 change; a read-only request without the instance ⇒ `FailedPrecondition`.
 Empirics behind the design (all pinned by tests): Iceberg reads, including
 tables created after the lockdown, keep working because the catalog endpoint
-(and the OAuth2 token URI, if any) is always appended to `allowed_directories`
-— since DuckDB 2.0.1 the REST catalog's HTTP requests are checked against it
-like S3 object reads are, where 1.5 let them bypass it; `allowed_directories` permits writes too (COPY TO an allowed
-prefix succeeds), so the parser check is not optional; spilling still works
+is always appended to `allowed_directories`, and an explicit OAuth2 token URI
+to `allowed_paths` — since DuckDB 2.0.1 the REST catalog's HTTP requests are
+checked against them like S3 object reads are, where 1.5 let them bypass it.
+The token URI must be an exact path: DuckDB appends `/` to every
+`allowed_directories` entry, which refused the token URL itself and broke the
+first token refresh (`TestReadOnlyTokenRefreshAfterLockdown`). The catalog
+prefix also lets `iceberg_metadata('<url>')` send token-less requests anywhere
+under it (README, Known gaps). `allowed_directories` permits writes too (COPY
+TO an allowed prefix succeeds), so the parser check is not optional; spilling still works
 (temp_directory is implicitly allowed); `disabled_filesystems='LocalFileSystem'`
 breaks spilling; external access off at open time prevents loading the
 extensions at all; the read-only instance must `LOAD httpfs/avro` explicitly
@@ -208,9 +213,9 @@ fails if a DuckDB bump starts writing v3 or deletion vectors.
 position delete under the partition spec current at `DELETE` time; DuckDB 2.0
 applies a delete only to data files of its own spec, so rows deleted from files
 written under an earlier spec read as live again. Nothing in the server can tell.
-`scripts/` holds the SQL that finds such tables, and the README section
-"Upgrading from DuckDB 1.5" holds the runbook: what it finds, the repair (delete
-again on 2.0) and its limits.
+`scripts/` holds the SQL that lists such rows and deletes exactly them again on
+2.0 (by data file and position), and the README section "Upgrading from DuckDB
+1.5" holds the runbook and its limits.
 
 **Connections are never pooled dirty.** Every statement run on a client's
 behalf is classified by DuckDB's parser first (`ArrowConn.ClassifyStatement`);
