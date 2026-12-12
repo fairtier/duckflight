@@ -4,10 +4,18 @@ package engine
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/duckdb/duckdb-go/v2"
 
 	"github.com/fairtier/duckflight/internal/config"
 )
@@ -182,19 +190,22 @@ func TestReadOnlyEngineReplacementConnections(t *testing.T) {
 }
 
 func TestHardenSQLOrder(t *testing.T) {
-	got := hardenSQL([]string{"s3://warehouse/", "it's"})
+	got := hardenSQL([]string{"s3://warehouse/", "it's"}, []string{"https://idp/token"})
 	var labels []string
 	for _, s := range got {
 		labels = append(labels, s.label)
 	}
-	want := "set allowed_directories,disable external access,lock configuration"
+	want := "set allowed_directories,set allowed_paths,disable external access,lock configuration"
 	if strings.Join(labels, ",") != want {
 		t.Fatalf("order = %v, want %s", labels, want)
 	}
 	if got[0].sql != "SET allowed_directories = ['s3://warehouse/', 'it''s']" {
 		t.Fatalf("allowed_directories SQL = %s", got[0].sql)
 	}
-	if len(hardenSQL(nil)) != 2 {
+	if got[1].sql != "SET allowed_paths = ['https://idp/token']" {
+		t.Fatalf("allowed_paths SQL = %s", got[1].sql)
+	}
+	if len(hardenSQL(nil, nil)) != 2 {
 		t.Fatal("no allowlist must still disable external access and lock")
 	}
 }
@@ -205,14 +216,111 @@ func TestReadOnlyAllowedDirectoriesDefault(t *testing.T) {
 		want []string
 	}{
 		{config.Config{ReadOnly: &config.ReadOnlyConfig{}}, nil},
-		{config.Config{IcebergEndpoint: "http://c", ReadOnly: &config.ReadOnlyConfig{}}, []string{"s3://"}},
-		{config.Config{IcebergEndpoint: "http://c", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{}}}, []string{}},
-		{config.Config{IcebergEndpoint: "http://c", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}}}, []string{"s3://wh/"}},
+		{config.Config{ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"/data/"}}}, []string{"/data/"}},
+		// The catalog is always reachable: DuckDB 2.0.1 checks its HTTP
+		// requests against the allowlist too.
+		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{}}, []string{"s3://", "http://c/catalog/"}},
+		{config.Config{IcebergEndpoint: "http://c/catalog/", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{}}}, []string{"http://c/catalog/"}},
+		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}}}, []string{"s3://wh/", "http://c/catalog/"}},
+		// An explicit token endpoint is an exact path, not a directory.
+		{config.Config{
+			IcebergEndpoint: "http://c/catalog", IcebergClientID: "id", IcebergOAuth2URI: "https://idp/token",
+			ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}},
+		}, []string{"s3://wh/", "http://c/catalog/"}},
 	}
 	for i, tc := range cases {
 		got := readOnlyAllowedDirectories(&tc.cfg)
 		if strings.Join(got, ",") != strings.Join(tc.want, ",") || (got == nil) != (tc.want == nil) {
 			t.Errorf("case %d: got %#v, want %#v", i, got, tc.want)
 		}
+	}
+}
+
+func TestReadOnlyAllowedPaths(t *testing.T) {
+	cases := []struct {
+		cfg  config.Config
+		want []string
+	}{
+		{config.Config{}, nil},
+		{config.Config{IcebergEndpoint: "http://c/catalog"}, nil},
+		// Without a client ID there is no token to fetch.
+		{config.Config{IcebergEndpoint: "http://c/catalog", IcebergOAuth2URI: "https://idp/token"}, nil},
+		// The default token endpoint lies under the catalog directory.
+		{config.Config{IcebergEndpoint: "http://c/catalog", IcebergClientID: "id"}, nil},
+		{config.Config{IcebergEndpoint: "http://c/catalog", IcebergClientID: "id", IcebergOAuth2URI: "https://idp/token"}, []string{"https://idp/token"}},
+	}
+	for i, tc := range cases {
+		got := readOnlyAllowedPaths(&tc.cfg)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("case %d: got %#v, want %#v", i, got, tc.want)
+		}
+	}
+}
+
+// TestReadOnlyTokenRefreshAfterLockdown fetches an OAuth2 token after the
+// lockdown, which is what the iceberg extension does when its token expires.
+// Creating an iceberg secret runs the same request (a POST to the token URL).
+// DuckDB 2.0.1 appends "/" to every allowed_directories entry, so the token URL
+// listed there was refused; it must be admitted exactly, and nothing next to it.
+func TestReadOnlyTokenRefreshAfterLockdown(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"t","token_type":"bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{
+		IcebergEndpoint:  srv.URL + "/catalog",
+		IcebergClientID:  "id",
+		IcebergOAuth2URI: srv.URL + "/token",
+		ReadOnly:         &config.ReadOnlyConfig{},
+	}
+	connector, err := duckdb.NewConnector(readOnlyDSN, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+	for _, ext := range []string{"httpfs", "iceberg"} {
+		if _, err := db.ExecContext(ctx, "INSTALL "+ext); err != nil {
+			t.Fatalf("INSTALL %s: %v", ext, err)
+		}
+		if _, err := db.ExecContext(ctx, "LOAD "+ext); err != nil {
+			t.Fatalf("LOAD %s: %v", ext, err)
+		}
+	}
+	for _, s := range hardenSQL(readOnlyAllowedDirectories(cfg), readOnlyAllowedPaths(cfg)) {
+		if _, err := db.ExecContext(ctx, s.sql); err != nil {
+			t.Fatalf("%s: %v", s.label, err)
+		}
+	}
+
+	fetch := func(name, uri string) error {
+		_, err := db.ExecContext(ctx, fmt.Sprintf(
+			"CREATE SECRET %s (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET 's', OAUTH2_SERVER_URI %s)",
+			name, quoteLiteral(uri)))
+		return err
+	}
+	if err := fetch("refresh", cfg.IcebergOAuth2URI); err != nil {
+		t.Fatalf("token fetch after lockdown: %v", err)
+	}
+	for i, uri := range []string{srv.URL + "/tokenX", srv.URL + "/token/x"} {
+		if err := fetch(fmt.Sprintf("beside%d", i), uri); err == nil {
+			t.Errorf("token fetch from %s after lockdown succeeded", uri)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(hits, ",") != "POST /token" {
+		t.Fatalf("requests = %v, want only POST /token", hits)
 	}
 }

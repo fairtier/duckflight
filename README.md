@@ -49,7 +49,7 @@ The `duckdb_arrow` build tag is required to enable the Arrow interface in go-duc
 docker build -t duckflight .
 ```
 
-The Docker image pre-downloads DuckDB extensions at build time into `/extensions` (JSON, Parquet and ICU are already built into the `duckdb-go` binary). No extension downloads happen at runtime — the image works in air-gapped environments. The DuckDB version is derived automatically from the `duckdb-go` module in `go.mod`.
+The Docker image pre-downloads DuckDB extensions at build time into `/extensions` (JSON, Parquet and ICU are already built into the `duckdb-go` binary). No extension downloads happen at runtime — the image works in air-gapped environments. The DuckDB version is derived automatically from the `duckdb-go-bindings` module pinned in `go.mod`.
 
 The extension set is build-arg configurable without forking the Dockerfile:
 
@@ -129,7 +129,7 @@ All configuration is via environment variables:
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
 | `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
-| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all |
+| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` (if set) as an exact URL in `allowed_paths` |
 | `TEMP_DIRECTORY`        |                 | DuckDB `temp_directory`. Without it an in-memory engine errors on larger-than-memory operations instead of spilling to disk |
 | `TEMP_DIRECTORY_MAX_MIB` |              | Most that queries may spill to `TEMP_DIRECTORY`, in MiB. A query that needs more fails and the server keeps running. Set it below the size of the volume. With read-only sessions on, that instance gets a quarter of it. Default: 90% of the free disk |
 | `LOG_LEVEL`             | `INFO`          | Log level: DEBUG, INFO, WARN, ERROR. `DEBUG` also puts SQL text on logs and spans                                      |
@@ -240,6 +240,13 @@ always has a transaction open, so close connections you no longer use. A call
 that finds every connection held by such clients waits up to 30 seconds and then
 fails with a message that says why.
 
+Since DuckDB 2.0, a statement that fails invalidates an open explicit
+transaction, whatever the error: a misspelled table or column, a failed cast, or
+a syntax error such as `SELEC 1`. Later statements then fail with gRPC
+`FAILED_PRECONDITION` until a `ROLLBACK`. A `COMMIT` of such a transaction rolls it back and returns `ABORTED`,
+because nothing was committed, and the Flight transaction handles that were part
+of it answer the same from then on.
+
 **OIDC** (`OIDC_ISSUER`) — clients fetch JWTs directly from your IdP; the server validates against its JWKS. ADBC's FlightSQL driver handles the OAuth2 flow including refresh:
 
 ```bash
@@ -297,16 +304,15 @@ UPDATE orders SET price = COALESCE(price, (CAST(? AS BIGINT) + 0));
 
 Some shorter ways fail, or give a wrong result without an error:
 
-- **`CAST(? AS BIGINT)` without the `+ 0`:** DuckDB casts it twice, can't tell its
-  type, and `setInt` is refused.
 - **A cast to fewer decimals than the column has:** `COALESCE(amount, CAST(… AS
   DECIMAL(38,9)))` cuts a `DECIMAL(38,18)` column to 9 decimals.
 - **`setString` without the cast:** in `(? IS NULL OR price = ?)`, DuckDB rounds the
   text to the column's type first, so `12.501` finds 12.50. If the value can have
   more decimals than the column, cast to a type that has them too. In
   `balance + ?`, DuckDB computes in `DOUBLE`.
-- **`toString()` instead of `toPlainString()`:** it can write `6E-13`, which DuckDB
-  turns into 0.000000001 instead of 0.
+- **A number with an exponent, such as `toString()` instead of `toPlainString()`
+  writes:** DuckDB doesn't round all of them exactly. `9.99999999949E-1` becomes
+  1.000000000 instead of 0.999999999.
 - **`CAST(? AS DOUBLE)`:** a `DOUBLE` holds about 15 digits and turns the whole
   expression into `DOUBLE`. A comparison can match other long decimals, and an
   `UPDATE` with `COALESCE(amount, CAST(? AS DOUBLE))` changes `amount` itself.
@@ -357,8 +363,8 @@ A read-only request:
 1. is served by a **second DuckDB instance** with its own pool, sessions and
    memory limit. It boots like the main one (extensions, secrets, the Iceberg
    catalog — attached `READ_ONLY`) and then, before serving anything, sets
-   `allowed_directories` (`READ_ONLY_ALLOWED_DIRECTORIES`),
-   `enable_external_access = false` and `lock_configuration = true`. These
+   `allowed_directories` (`READ_ONLY_ALLOWED_DIRECTORIES`), `allowed_paths`
+   (the OAuth2 token URL, if set), `enable_external_access = false` and `lock_configuration = true`. These
    settings are instance-wide and one-way in DuckDB, which is why it is a
    separate instance rather than a pool on the main one;
 2. has every statement checked by **DuckDB's own parser** before it reaches
@@ -424,15 +430,23 @@ files and `http(s)://` URLs; any S3 path outside `allowed_directories`;
   the network or state is admitted by the denylist until it is named there
   (the engine confinement still applies to it).
 
-**Known gaps.** The Iceberg REST catalog's HTTP traffic is not subject to
-`allowed_directories` (it does not go through DuckDB's file system), which is
-why Iceberg keeps working; a read-only caller can make the instance send
-catalog lookups for any table name, but only to the configured catalog. The
-DuckDB-specific `PIVOT t ON … USING …` *statement* is refused (the parser
+**Known gaps.** The Iceberg catalog endpoint is always in
+`allowed_directories` (since DuckDB 2.0.1 its HTTP requests are checked there
+too), which is why Iceberg keeps working. That admits more than the catalog API:
+`iceberg_metadata` and `iceberg_snapshots` take a path as well as a table, so a
+read-only caller can make the instance send requests to any URL under the
+endpoint, without the catalog's token. With no path in `ICEBERG_ENDPOINT` that
+is the whole host, e.g. Lakekeeper's `/management` API; give the endpoint its
+path (`…/catalog`) and keep management endpoints from answering anonymous
+requests. An explicit `ICEBERG_OAUTH2_URI` is admitted as that one URL
+(`allowed_paths`): DuckDB appends `/` to every `allowed_directories` entry, which
+would refuse the token URL itself and fail every lake query from the first token
+refresh on. `TestReadOnlyTokenRefreshAfterLockdown` fetches a token after the
+lockdown; a real expiry against an OAuth2-authenticated catalog is not exercised
+(Lakekeeper runs without auth in the integration tests).
+The DuckDB-specific `PIVOT t ON … USING …` *statement* is refused (the parser
 check cannot serialize it); the SQL-standard `FROM t PIVOT (… FOR … IN …)`
-and `UNPIVOT` work. OAuth2-authenticated catalogs were not exercised by the
-integration tests (Lakekeeper runs without auth there), so token refresh after
-the lockdown is untested.
+and `UNPIVOT` work.
 Settings tried and rejected: `disabled_filesystems = 'LocalFileSystem'` is
 global and breaks spilling to `temp_directory`; `enable_external_access =
 false` at open time (DSN) prevents loading the Iceberg extensions at all.
@@ -479,6 +493,73 @@ For [read-only sessions](#read-only-sessions) the chart can take two values from
 - `auth.readOnlyTokensSecret` (`name`, `key`): the read-only tokens, when they live apart from `auth.existingSecret`. Without the Secret the server starts with read-only sessions off.
 - `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected.
 
+## Upgrading from DuckDB 1.5: partition-evolved tables
+
+DuckFlight on DuckDB 2.0 can show rows again that a DuckDB 1.5.x `DELETE`
+removed. This happens only on an Iceberg table whose partitioning was changed
+(`ALTER TABLE … SET PARTITIONED BY`) before the `DELETE`, and only to rows in
+data files written under the earlier partitioning. DuckDB 1.5.x recorded every
+position delete under the partitioning current at the time of the `DELETE`.
+Iceberg applies a position delete only to data files of its own partitioning,
+which DuckDB 2.0 does, so those deletes stop applying. No error is raised: the
+rows read as live. Tables that were never repartitioned are not affected.
+
+**Run the checks before upgrading.** The rows come back the moment a reader on
+DuckDB 2.0 serves the table. Run the checks with DuckDB 1.5 before moving a
+deployment to 2.0, and repair as soon as it has moved. A writer still on DuckDB
+1.5 that deletes rows (dbt models run through DuckDB 1.5, say) keeps creating affected deletes until it moves to 2.0 too, so check
+again once the last one has.
+
+Three scripts in [`scripts/`](scripts/) handle one table each. Set the table
+name in the file (the repair script names it twice) and send the whole file as
+one statement, with a read-write credential (read-only sessions refuse `SET
+VARIABLE`, `query()` and the file readers). All three read the table's current
+snapshot.
+
+1. [`partition-specs-in-use.sql`](scripts/partition-specs-in-use.sql) is the
+   cheap first filter. It reads only the manifest list. A table can be affected
+   only if it uses more than one `partition_spec_id` and has a delete manifest
+   (`check_further` is true). Runs on DuckDB 1.5 and 2.0.
+2. [`detect-partition-evolved-deletes.sql`](scripts/detect-partition-evolved-deletes.sql)
+   lists the rows that come back, one per stale delete record: the data file and
+   the row's position in it, the delete file, and the two specs that don't
+   match. Runs on DuckDB 1.5 and 2.0. On 2.0 it also shows `live_now` (the row
+   is served again) and `row_values` (the row as served). On 1.5 the rows are
+   still hidden, so `live_now` is false there and `row_values` empty. An empty
+   result means the table is not affected.
+3. [`repair-partition-evolved-deletes.sql`](scripts/repair-partition-evolved-deletes.sql)
+   deletes exactly the listed rows, by data file and position, through DuckDB
+   2.0. The new delete records are filed under the data file's own
+   partitioning, and readers on DuckDB 1.5 and 2.0 then agree. A row written
+   after the original `DELETE` is in another data file and cannot match.
+   Running the script again deletes nothing, and on DuckDB 1.5 it deletes
+   nothing at all. Afterwards the detect script still lists the rows, because
+   the stale 1.5 records stay in the table, but with `live_now` false.
+
+Re-running the original `DELETE` statement instead is correct only if its
+predicate still matches exactly the rows the detect script lists, and nothing
+written since. On a live table that is rarely certain, and when dbt or dlt
+generated the `DELETE`, the predicate is usually not known. Use the repair
+script.
+
+Limits:
+
+- **Credentials vended by the catalog are untested.** The scripts read the
+  manifest list and delete files with `read_avro` and `read_parquet`, which were
+  checked against a static S3 key (`S3_*`). Whether the catalog's vended
+  credentials reach those paths has not been checked.
+- **Other readers can still disagree.** After the repair, pyiceberg 0.12.0
+  still returned rows that DuckDB 1.5 had deleted in our test, including rows
+  whose delete was filed under the right partitioning, which the scripts don't
+  list. Check every reader of the table, not only DuckDB.
+
+A related case, without a repair: on a table whose partitioning was removed
+entirely (`ALTER TABLE … RESET PARTITIONED BY`) and that then got more rows,
+a DuckDB 1.5.6 `DELETE` fails with `Can't change source type (STRUCT(…)) to
+target type ("NULL")`. After that, neither 1.5.6 nor 2.0.1 could read the table
+in our test, which did not check whether reads already failed before the
+`DELETE`. Don't remove the partitioning of a table that DuckDB writes to.
+
 ## Testing
 
 ```bash
@@ -516,6 +597,7 @@ internal/
   telemetry/         OpenTelemetry SDK setup (OTLP traces/logs, Prometheus metrics)
 helm/duckflight/     Helm chart for Kubernetes deployment
 test/                Iceberg integration tests (testcontainers)
+scripts/             Upgrade checks to run by hand against a catalog
 docs/                Design documents for planned features
 ```
 

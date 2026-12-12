@@ -242,11 +242,22 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 		}
 	}
 
+	// Statements that aren't queries (DML, DDL, bare BEGIN/COMMIT) have no schema
+	// to report; DoGet/DoPut will execute the original query on the right
+	// connection where it works naturally. They must not reach the probe: it
+	// would fail, and a failure invalidates the client's open transaction. An
+	// event, not an error: this is the expected outcome for every prepared
+	// non-query statement.
+	if !ac.HasProbeableSchema(ctx, query) {
+		span.AddEvent("prepared.schema_unavailable")
+		return result, nil
+	}
+
 	// Wrapping in a subselect rather than appending " LIMIT 0" keeps the probe
 	// from executing the statement: a trailing line comment would swallow the
 	// suffix, and `UPDATE … RETURNING x LIMIT 0` is a valid statement that
 	// performs the update.
-	probe := fmt.Sprintf("SELECT * FROM (%s) AS t LIMIT 0", query)
+	probe := engine.SchemaProbe(query)
 	if err := errors.Join(s.checkReadOnlySQL(ctx, probe), s.checkWrappedProbe(ctx, ac, probe)); err != nil {
 		// Skip the probe, not the statement: DoGet/DoPut classify the
 		// client's own SQL before executing it and refuse it there.
@@ -259,11 +270,8 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 		rdr, err = ac.Arrow.QueryContext(ctx, probe, make([]any, len(probeArgs))...)
 	}
 	if err != nil {
-		// Return handle without schema if schema detection fails. This covers
-		// statements that aren't queries (DML, DDL, bare BEGIN/COMMIT) —
-		// DoGet/DoPut will execute the original query on the right connection
-		// where it works naturally. An event, not an error: this is the
-		// expected outcome for every prepared non-query statement.
+		// Return handle without schema if schema detection fails: a query that
+		// doesn't bind reports its error when the client executes it.
 		span.AddEvent("prepared.schema_unavailable")
 		return result, nil
 	}
@@ -389,7 +397,7 @@ func (s *DuckFlightSQLServer) DoGetPreparedStatement(
 			queryCountAdd(ctx, "timeout")
 			return nil, nil, status.Error(codes.DeadlineExceeded, "query exceeded time limit")
 		}
-		return nil, nil, queryError("query execution error", err)
+		return nil, nil, clientQueryError(ctx, ac, "query execution error", err)
 	}
 	execSpan.End()
 
@@ -543,7 +551,7 @@ func (s *DuckFlightSQLServer) DoPutPreparedStatementUpdate(
 		total, err = ac.ExecContext(ctx, ps.query)
 		if err != nil {
 			total = 0
-			return 0, otelutil.Failed(span, status.Errorf(codes.Internal, "update error: %s", err))
+			return 0, otelutil.Failed(span, status.Errorf(statementErrorCode(ctx, ac, err, codes.Internal), "update error: %s", err))
 		}
 		return total, nil
 	}
@@ -551,7 +559,7 @@ func (s *DuckFlightSQLServer) DoPutPreparedStatementUpdate(
 	for _, row := range args {
 		n, err := ac.ExecContext(ctx, ps.query, row...)
 		if err != nil {
-			return total, otelutil.Failed(span, status.Errorf(codes.Internal, "update error: %s", err))
+			return total, otelutil.Failed(span, status.Errorf(statementErrorCode(ctx, ac, err, codes.Internal), "update error: %s", err))
 		}
 		total += n
 	}

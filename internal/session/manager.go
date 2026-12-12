@@ -282,9 +282,10 @@ func (m *Manager) tryReclaim(sess *Session, evenInTxn bool, span trace.Span) (ev
 		sess.mu.Unlock()
 		return false, false
 	}
-	// An error means an aborted transaction, which its client has yet to end.
-	open, err := sess.conn.InExplicitTransaction(context.Background())
-	open = open || err != nil
+	// An aborted transaction is still open: its client has yet to end it. So is
+	// one the probe could not read.
+	state, err := sess.conn.TransactionState(context.Background())
+	open := state != engine.TxnStateNone || err != nil
 	idle := time.Since(time.Unix(0, sess.lastUsed.Load()))
 	if open && (!evenInTxn || idle < m.txnGrace) {
 		sess.mu.Unlock()

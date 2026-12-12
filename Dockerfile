@@ -33,21 +33,33 @@ ARG CORE_EXTENSIONS="iceberg avro httpfs"
 ARG COMMUNITY_EXTENSIONS=""
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download github.com/duckdb/duckdb-go/v2
-RUN DUCKDB_VERSION=$(grep -m1 '^DUCKDB_VERSION=' \
-      "$(go env GOMODCACHE)"/github.com/duckdb/duckdb-go/v2@*/Makefile \
-      | cut -d= -f2) && \
-    DUCKDB_PLATFORM="linux_${TARGETARCH}" && \
-    EXT_DIR="/extensions/${DUCKDB_VERSION}/${DUCKDB_PLATFORM}" && \
-    mkdir -p "${EXT_DIR}" && \
-    for ext in ${CORE_EXTENSIONS}; do \
-      curl -fsSL "https://extensions.duckdb.org/${DUCKDB_VERSION}/${DUCKDB_PLATFORM}/${ext}.duckdb_extension.gz" \
-        | gunzip > "${EXT_DIR}/${ext}.duckdb_extension"; \
-    done && \
-    for ext in ${COMMUNITY_EXTENSIONS}; do \
-      curl -fsSL "https://community-extensions.duckdb.org/${DUCKDB_VERSION}/${DUCKDB_PLATFORM}/${ext}.duckdb_extension.gz" \
-        | gunzip > "${EXT_DIR}/${ext}.duckdb_extension"; \
-    done
+# The version comes from the manifest in duckdb-go-bindings, the module that
+# actually ships the libraries, at the version go.mod pins. It cannot drift from
+# the binary built above. Anything but a plausible tag fails the build, because
+# an empty version would otherwise produce a broken download URL and path.
+#
+# `set -e` with no pipes on purpose: a `curl | gunzip` reports only gunzip's
+# status, and a loop only its last iteration's, so one failed download in the
+# middle of the list would leave a missing or truncated extension in the image
+# and surface only at runtime, where the image has no way to fetch it.
+RUN go mod download github.com/duckdb/duckdb-go-bindings
+RUN set -eu; \
+    BINDINGS_DIR="$(go list -m -f '{{.Dir}}' github.com/duckdb/duckdb-go-bindings)"; \
+    DUCKDB_VERSION="$(sed -n 's/^ *"duckdb_version": *"\([^"]*\)",*$/\1/p' "${BINDINGS_DIR}/duckdb-release.json")"; \
+    case "${DUCKDB_VERSION}" in \
+      v[0-9]*.[0-9]*.[0-9]*) ;; \
+      *) echo "cannot derive the DuckDB version from duckdb-release.json: '${DUCKDB_VERSION}'" >&2; exit 1 ;; \
+    esac; \
+    DUCKDB_PLATFORM="linux_${TARGETARCH}"; \
+    EXT_DIR="/extensions/${DUCKDB_VERSION}/${DUCKDB_PLATFORM}"; \
+    mkdir -p "${EXT_DIR}"; \
+    fetch() { \
+      curl -fsSL -o "${EXT_DIR}/$2.duckdb_extension.gz" \
+        "https://$1/${DUCKDB_VERSION}/${DUCKDB_PLATFORM}/$2.duckdb_extension.gz"; \
+      gunzip "${EXT_DIR}/$2.duckdb_extension.gz"; \
+    }; \
+    for ext in ${CORE_EXTENSIONS}; do fetch extensions.duckdb.org "${ext}"; done; \
+    for ext in ${COMMUNITY_EXTENSIONS}; do fetch community-extensions.duckdb.org "${ext}"; done
 
 # Standalone extensions-only image (build with `--target extensions`). Meant
 # to run as an initContainer that copies /extensions into an emptyDir mounted

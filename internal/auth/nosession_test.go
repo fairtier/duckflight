@@ -247,6 +247,13 @@ func TestNoSessionTransactionsAreSeparate(t *testing.T) {
 	require.Equal(t, "42", inTxn(a, txnA, "SELECT x FROM tmp"))
 	_, err = b.fetch(txnB.Execute(b.ctx, "SELECT x FROM tmp"))
 	require.Error(t, err)
+	// Since DuckDB 2.0 that error invalidates B's transaction, and only B's.
+	_, err = txnB.ExecuteUpdate(b.ctx, "INSERT INTO acc VALUES ('b', 0)")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.NoError(t, txnB.Rollback(b.ctx))
+	require.Equal(t, "42", inTxn(a, txnA, "SELECT x FROM tmp"), "A's transaction is untouched")
+	txnB, err = b.BeginTransaction(b.ctx)
+	require.NoError(t, err)
 
 	// B's commit is B's alone, and so is A's rollback.
 	_, err = txnB.ExecuteUpdate(b.ctx, "INSERT INTO acc VALUES ('b', 1)")

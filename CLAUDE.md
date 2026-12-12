@@ -63,6 +63,7 @@ internal/
     logging.go               loggingServer wrapper, GRPCLoggingMiddleware
 test/
   iceberg_integration_test.go  Full-stack tests with testcontainers (Postgres, MinIO, Lakekeeper)
+scripts/                   SQL run by hand against a catalog (README, "Upgrading from DuckDB 1.5")
 ```
 
 ## Key Design Decisions
@@ -138,10 +139,16 @@ Transactions remember their plane; a request may only use a transaction of
 its own plane. No read-only setting ⇒ no second instance and no behavior
 change; a read-only request without the instance ⇒ `FailedPrecondition`.
 Empirics behind the design (all pinned by tests): Iceberg reads, including
-tables created after the lockdown, keep working because the REST catalog's HTTP
-traffic bypasses `allowed_directories` while S3 object reads are checked
-against it; `allowed_directories` permits writes too (COPY TO an allowed
-prefix succeeds), so the parser check is not optional; spilling still works
+tables created after the lockdown, keep working because the catalog endpoint
+is always appended to `allowed_directories`, and an explicit OAuth2 token URI
+to `allowed_paths` — since DuckDB 2.0.1 the REST catalog's HTTP requests are
+checked against them like S3 object reads are, where 1.5 let them bypass it.
+The token URI must be an exact path: DuckDB appends `/` to every
+`allowed_directories` entry, which refused the token URL itself and broke the
+first token refresh (`TestReadOnlyTokenRefreshAfterLockdown`). The catalog
+prefix also lets `iceberg_metadata('<url>')` send token-less requests anywhere
+under it (README, Known gaps). `allowed_directories` permits writes too (COPY
+TO an allowed prefix succeeds), so the parser check is not optional; spilling still works
 (temp_directory is implicitly allowed); `disabled_filesystems='LocalFileSystem'`
 breaks spilling; external access off at open time prevents loading the
 extensions at all; the read-only instance must `LOAD httpfs/avro` explicitly
@@ -163,6 +170,52 @@ cancelled — and streams Arrow batches via a channel.
 **Transaction snapshot.** `BeginTransaction` forces snapshot initialization with
 `SELECT 0 FROM duckdb_tables() LIMIT 0` immediately after `BEGIN`, because
 DuckDB defers snapshot to first statement otherwise.
+
+**Errors invalidate transactions.** As of DuckDB 2.0.1 every error inside an
+explicit transaction invalidates it: a syntax error (`SELEC 1`), a misspelled
+table or column, a failed cast. 2.0.0 still spared syntax errors
+(duckdb/duckdb#27292); on 1.5 only the conversion kind invalidated. That is
+`default_transaction_invalidation_policy`, left at its default
+`ALL_ERRORS_INVALIDATE_TRANSACTION`; `SYNTACTIC_ERRORS_DO_NOT_INVALIDATE` is the
+1.5-like value. `STANDARD_POLICY` is accepted but behaves like the default.
+`TestInvalidationPolicy` pins all of this.
+
+Every later statement fails until a ROLLBACK, and a COMMIT succeeds silently and
+discards the writes. So `ArrowConn.TransactionState` reads an invalidated
+transaction as a state rather than a probe failure, or a client could never roll
+it back; a COMMIT of one, SQL or Flight, rolls back and returns `Aborted` rather
+than report success, in any spelling (`leadingKeyword`); and any statement that
+fails on the aborted state returns `FailedPrecondition`, as do BEGIN and scripts.
+Flight handles opened before such a rollback are dead from then on: statements
+and commits return `Aborted` and a rollback is an OK no-op, because running on the
+connection would autocommit, or touch a newer transaction. A client's own SQL
+ROLLBACK does not kill handles, since dialects issue it around a handle they keep
+using. Server-internal statements must not be allowed to fail on a client's
+connection, which is why the schema probes check `ArrowConn.HasProbeableSchema`
+first: it rules out by statement type what can't be wrapped, then asks
+`json_serialize_sql`, which reports a parser error as a value instead of raising
+it, whether the wrapped probe parses (`SELECT 1;`, a trailing line comment,
+`PRAGMA` and real scripts don't). Classifying itself can't avoid it: a client
+statement that doesn't prepare invalidates the transaction when it is
+classified, exactly as running it would.
+
+**Parquet NaN, and Iceberg format v2.** DuckDB 2.0 trusts a Parquet file's
+min/max to bound every FLOAT/DOUBLE value unless the file has a `nan_count`, and
+the writers of our tables (pyarrow under dlt and pyiceberg, DuckDB 1.5) write
+none while leaving NaN out of min/max. So boot runs `SET GLOBAL
+parquet_can_have_nan = true` on both instances, or `isnan(x)`, `x = 'NaN'` and
+`x > 100` skip the row groups holding a NaN (`TestParquetNaNOutsideStatistics`).
+Tables DuckFlight creates are Iceberg format v2 with Parquet position deletes,
+which every other reader of the lake still reads; `TestIceberg_FormatVersion2`
+fails if a DuckDB bump starts writing v3 or deletion vectors.
+
+**DuckDB 1.5 deletes on partition-evolved tables.** DuckDB 1.5.x filed every
+position delete under the partition spec current at `DELETE` time; DuckDB 2.0
+applies a delete only to data files of its own spec, so rows deleted from files
+written under an earlier spec read as live again. Nothing in the server can tell.
+`scripts/` holds the SQL that lists such rows and deletes exactly them again on
+2.0 (by data file and position), and the README section "Upgrading from DuckDB
+1.5" holds the runbook and its limits.
 
 **Connections are never pooled dirty.** Every statement run on a client's
 behalf is classified by DuckDB's parser first (`ArrowConn.ClassifyStatement`);
@@ -258,7 +311,7 @@ makes the outage longer.
 | Package                                       | Version | Purpose                                  |
 |-----------------------------------------------|---------|------------------------------------------|
 | `github.com/apache/arrow-go/v18`              | v18.9.0 | Arrow types, Flight SQL server framework |
-| `github.com/duckdb/duckdb-go/v2`              | v2.10500.0 | DuckDB driver with Arrow interface    |
+| `github.com/duckdb/duckdb-go/v2`              | v2.20001.0 | DuckDB driver with Arrow interface (DuckDB 2.0.1) |
 | `github.com/prometheus/client_golang`         | v1.23.2 | Prometheus metrics                       |
 | `google.golang.org/grpc`                      | v1.81.1 | gRPC framework                           |
 | `github.com/apache/arrow-adbc/go/adbc`        | v1.10.0 | ADBC driver (used in tests)              |

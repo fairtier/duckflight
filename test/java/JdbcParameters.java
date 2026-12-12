@@ -409,10 +409,13 @@ public class JdbcParameters {
       equal((String) number[1], execute(text, p -> p.setString(1, value.toPlainString())));
     }
 
-    // What the README warns about. If one of these changes, so must the README.
+    // What the README warns about. If one of these changes, so must the README. DuckDB 1.5 turned
+    // toString()'s 6.0E-13 into 0.000000001; 2.0 rounds it right, but an exponent is still not
+    // exact.
     equal(
-        "0.000000001",
+        "0.000000000",
         execute(text, p -> p.setString(1, BigDecimal.valueOf(6E-13).toString())));
+    equal("1.000000000", execute(text, p -> p.setString(1, "9.99999999949E-1")));
     String optional = "SELECT id FROM jdbc_params WHERE (? IS NULL OR price = %s)";
     Binder close =
         p -> {
@@ -571,11 +574,8 @@ public class JdbcParameters {
         "Binding value of type LONG is not yet supported",
         "SELECT CAST(? AS DECIMAL(38,0))",
         p -> p.setLong(1, 1));
-    // Casts next to a DECIMAL that look right and are not: DuckDB doesn't know these types.
-    refuses(
-        "for expected Arrow type Utf8",
-        "SELECT id FROM jdbc_params WHERE price > CAST(? AS BIGINT)",
-        p -> p.setInt(1, 12));
+    // A cast next to a DECIMAL that looks right and is not: DuckDB doesn't know its type. (The bare
+    // CAST(? AS BIGINT) used to be the other one; DuckDB 2.0 knows it.)
     refuses(
         "for expected Arrow type Utf8",
         "UPDATE jdbc_params SET amount = amount + ?",
