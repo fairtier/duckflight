@@ -63,6 +63,7 @@ internal/
     logging.go               loggingServer wrapper, GRPCLoggingMiddleware
 test/
   iceberg_integration_test.go  Full-stack tests with testcontainers (Postgres, MinIO, Lakekeeper)
+scripts/                   SQL run by hand against a catalog (README, "Upgrading from DuckDB 1.5")
 ```
 
 ## Key Design Decisions
@@ -202,6 +203,14 @@ parquet_can_have_nan = true` on both instances, or `isnan(x)`, `x = 'NaN'` and
 Tables DuckFlight creates are Iceberg format v2 with Parquet position deletes,
 which every other reader of the lake still reads; `TestIceberg_FormatVersion2`
 fails if a DuckDB bump starts writing v3 or deletion vectors.
+
+**DuckDB 1.5 deletes on partition-evolved tables.** DuckDB 1.5.x filed every
+position delete under the partition spec current at `DELETE` time; DuckDB 2.0
+applies a delete only to data files of its own spec, so rows deleted from files
+written under an earlier spec read as live again. Nothing in the server can tell.
+`scripts/` holds the SQL that finds such tables, and the README section
+"Upgrading from DuckDB 1.5" holds the runbook: what it finds, the repair (delete
+again on 2.0) and its limits.
 
 **Connections are never pooled dirty.** Every statement run on a client's
 behalf is classified by DuckDB's parser first (`ArrowConn.ClassifyStatement`);

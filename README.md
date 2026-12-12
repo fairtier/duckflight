@@ -486,6 +486,55 @@ For [read-only sessions](#read-only-sessions) the chart can take two values from
 - `auth.readOnlyTokensSecret` (`name`, `key`): the read-only tokens, when they live apart from `auth.existingSecret`. Without the Secret the server starts with read-only sessions off.
 - `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected.
 
+## Upgrading from DuckDB 1.5: partition-evolved tables
+
+DuckFlight on DuckDB 2.0 can show rows again that a DuckDB 1.5.x `DELETE`
+removed. This happens only on an Iceberg table whose partitioning was changed
+(`ALTER TABLE … SET PARTITIONED BY`) before the `DELETE`, and only to rows in
+data files written under the earlier partitioning. DuckDB 1.5.x recorded every
+position delete under the partitioning current at the time of the `DELETE`.
+Iceberg applies a position delete only to data files of its own partitioning,
+which DuckDB 2.0 does, so those deletes stop applying. No error is raised: the
+rows read as live. Tables that were never repartitioned are not affected.
+
+Two scripts in [`scripts/`](scripts/) find them. Each checks one table: replace
+`lake.default.my_table` and send the whole file as one statement, with a
+read-write credential (read-only sessions refuse `SET VARIABLE` and the file
+readers). Both run on DuckDB 1.5 and 2.0, so they can be run before the upgrade.
+
+1. [`partition-specs-in-use.sql`](scripts/partition-specs-in-use.sql) is the
+   cheap first filter. It reads only the current snapshot's manifest list. A
+   table can be affected only if it uses more than one `partition_spec_id` and
+   has a delete manifest (`check_further` is true).
+2. [`detect-partition-evolved-deletes.sql`](scripts/detect-partition-evolved-deletes.sql)
+   counts the affected rows. It reads the delete files and matches each delete
+   record against the data file it names. `rows_that_come_back` is the number of
+   deleted rows that DuckDB 2.0 shows again.
+
+**Repair:** after the upgrade, run the same `DELETE` again through DuckFlight on
+DuckDB 2.0. DuckDB 2.0 records the delete under the data file's own
+partitioning, and readers on DuckDB 1.5 and 2.0 then agree.
+
+Limits:
+
+- **Credentials vended by the catalog are untested.** The scripts read the
+  manifest list and delete files with `read_avro` and `read_parquet`, which were
+  checked against a static S3 key (`S3_*`). Whether the catalog's vended
+  credentials reach those paths has not been checked.
+- **A repaired table still counts.** The stale 1.5 delete records stay in the
+  table after the repair, so the script keeps reporting them. Check the result
+  with a `SELECT` of the deleted rows instead.
+- **Other readers can still disagree.** After the repair, pyiceberg 0.12.0
+  still returned some of the deleted rows in our test. It applies the 1.5
+  deletes differently again. Check every reader of the table, not only DuckDB.
+
+A related case, without a repair: on a table whose partitioning was removed
+entirely (`ALTER TABLE … RESET PARTITIONED BY`) and that then got more rows,
+a DuckDB 1.5.6 `DELETE` fails with `Can't change source type (STRUCT(…)) to
+target type ("NULL")`. After that, neither 1.5.6 nor 2.0.1 could read the table
+in our test, which did not check whether reads already failed before the
+`DELETE`. Don't remove the partitioning of a table that DuckDB writes to.
+
 ## Testing
 
 ```bash
@@ -523,6 +572,7 @@ internal/
   telemetry/         OpenTelemetry SDK setup (OTLP traces/logs, Prometheus metrics)
 helm/duckflight/     Helm chart for Kubernetes deployment
 test/                Iceberg integration tests (testcontainers)
+scripts/             Upgrade checks to run by hand against a catalog
 docs/                Design documents for planned features
 ```
 
