@@ -35,6 +35,8 @@ internal/
   engine/
     engine.go                DuckDB connector lifecycle, boot SQL, Iceberg ATTACH
     pool.go                  Bounded channel-based ArrowConn pool
+    ingest.go                Bulk ingest through DuckDB's query appender (ArrowConn.Ingest, ColumnDefs)
+    typename.go              DuckDB logical type → SQL type name, for the table ingest creates
     readonly.go              Hardened read-only DuckDB instance (ext access off, lake READ_ONLY, config locked)
     metrics.go               Per-pool instruments (idle/max gauges, acquire duration, recycle counters)
   otelutil/otelutil.go       Shared OTel scope name, Tracer()/Meter(), span error recording
@@ -240,6 +242,26 @@ parameters re-run the leading statements once per row. Policy checks that
 must see inside a script (`REJECT_CLIENT_EXTENSIONS`, read-only sessions) use
 `internal/sqlguard`, which splits and classifies on its own isolated DuckDB
 instance instead of on the serving connection.
+
+**Bulk ingest goes through DuckDB's query appender, not an Arrow view.**
+`DoPutCommandStatementIngest` hands each batch to `ArrowConn.Ingest`
+([internal/engine/ingest.go](internal/engine/ingest.go)): DuckDB converts it
+with its own Arrow reader (`duckdb_data_chunk_from_arrow`) and a query
+appender runs `INSERT INTO <target> SELECT * FROM __ingest_rows` over the
+chunks, in the connection's current transaction. The rows exist only inside
+that statement. The earlier way, duckdb-go's `Arrow.RegisterView`, failed for
+every target on every workspace: DuckDB's C API creates that view as a
+*persistent* one in the default database, which is the Iceberg catalog, and
+Iceberg refuses views. Moving the view to `memory` instead would have broken
+ingest inside a transaction (DuckDB lets a transaction write to one database
+only, and creating the view is a write); `temp` refuses a non-temporary view.
+The appender takes DML only, so a new table is created first with
+`CREATE TABLE IF NOT EXISTS <target> (<ColumnDefs>)`: the types are DuckDB's
+own conversion of the Arrow schema, spelled out by `typename.go`;
+`TestColumnDefsMatchDuckDB` holds them equal to `CREATE TABLE … AS` over the
+view. The statement runs every `IngestFlushRows` (102,400) rows, below
+DuckDB's own appender flush size so the returned count stays exact, and once
+at the end — one Iceberg commit per run, not per Arrow batch.
 
 **Prepared statements.** Query-string-based with bind parameters applied at
 execute time (`DoGetPreparedStatement` binds the last parameter row through
@@ -453,7 +475,14 @@ All via environment variables. See README.md for the full table. Key ones:
   `test/java/JdbcParameters.java` with the real Arrow JDBC driver in a Java
   container, away from UTC. The driver's version and checksum are in the Go file.
 
-Test helper: `server.SeedSQL(ctx, sql)` executes setup SQL on the global engine.
+- **lake_stack_test.go** — `startLakeStack`: Lakekeeper + PostgreSQL + Silo
+  (MinIO) in containers, shared by the Iceberg suite and the SQLAlchemy suite.
+  The SQLAlchemy suite runs a second, lake-attached DuckFlight for
+  `test/python/test_ingest.py` (ADBC `adbc_ingest`), reached through
+  `DUCKFLIGHT_LAKE_PORT`.
+
+Test helper: `server.SeedSQL(ctx, sql)` executes setup SQL on the global
+engine, which is the server created last.
 
 **Bare BEGIN/COMMIT/ROLLBACK** sent as SQL strings (e.g. by the gizmosql
 SQLAlchemy dialect's `do_begin`/`do_commit`/`do_rollback`) are handled

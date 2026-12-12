@@ -337,6 +337,29 @@ A `UBIGINT` parameter refuses negative numbers, and with them the numbers from
 2<sup>63</sup> on, which the driver sends as negative ones. For those, write
 `CAST(CAST(? AS VARCHAR) AS UBIGINT)` and use `setString`.
 
+## Bulk ingest
+
+ADBC's `adbc_ingest` (Flight SQL `CommandStatementIngest`) writes Arrow data
+into a table: in the Iceberg catalog, which is the default, or in DuckDB's own
+`memory` database.
+
+```python
+with conn.cursor() as cur:
+    cur.adbc_ingest("orders", table, mode="create_append")  # lake."default".orders
+    cur.adbc_ingest("orders", table, mode="append", catalog_name="lake", db_schema_name="sales")
+```
+
+- A new table gets the types DuckDB gives the Arrow columns, the same as
+  `CREATE TABLE … AS` over the data would. A stream with no rows still
+  creates it. DuckDB reads no Arrow half floats (`float16`).
+- `mode="replace"` drops the table and creates it again. `mode="create"`
+  appends to a table that already exists instead of failing.
+- The rows are written every 102,400 rows and once at the end, so a large
+  ingest into an Iceberg table makes one commit for each of those, not one
+  per Arrow batch. In autocommit, rows written before an error stay. Inside a
+  transaction a rollback takes them all back; without a session, ingest with
+  autocommit off commits at once (see the table above).
+
 ## Read-only sessions
 
 A caller can be limited to reading. The credential decides — the client cannot
@@ -577,11 +600,11 @@ cmd/server/          Entry point, env config, graceful shutdown
 internal/
   auth/              gRPC bearer token middleware, read-only credentials
   config/            Config struct and defaults
-  engine/            DuckDB lifecycle, Arrow connection pool, hardened read-only instance
+  engine/            DuckDB lifecycle, Arrow connection pool, bulk ingest, hardened read-only instance
   sqlguard/          Parser-based statement policy on an isolated DuckDB instance
   server/
     server.go          FlightSQL server core, SqlInfo registration
-    statements.go      Query execution, DML
+    statements.go      Query execution, DML, bulk ingest
     prepared.go        Prepared statements
     parameters.go      Parameter types described to clients (JDBC)
     transactions.go    BEGIN/COMMIT/ROLLBACK

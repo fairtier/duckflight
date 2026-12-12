@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	duckdb "github.com/duckdb/duckdb-go/v2"
@@ -760,53 +759,26 @@ func qualifiedTableName(catalog, schema, table string) string {
 	return strings.Join(parts, ".")
 }
 
-// ingestBatch registers a single Arrow record batch as the DuckDB view named
-// view and executes the given SQL against it. Returns the number of affected
-// rows.
-//
-// DuckDB creates the view in the database that all connections share, so its
-// name must be unique: another ingest using the same one would replace it with
-// its own rows, or leave it pointing at memory that has been freed.
-func ingestBatch(ctx context.Context, ac *engine.ArrowConn, rec arrow.RecordBatch, view, query string) (int64, error) {
-	recReader, err := array.NewRecordReader(rec.Schema(), []arrow.RecordBatch{rec})
-	if err != nil {
-		return 0, status.Errorf(codes.Internal, "create record reader: %s", err)
+// nextBatch adapts a MessageReader to [engine.ArrowConn.Ingest].
+func nextBatch(rdr flight.MessageReader) func() (arrow.RecordBatch, error) {
+	return func() (arrow.RecordBatch, error) {
+		if rdr.Next() {
+			return rdr.RecordBatch(), nil
+		}
+		if err := rdr.Err(); err != nil {
+			return nil, status.Errorf(codes.Internal, "reading ingest stream: %s", err)
+		}
+		return nil, nil
 	}
-	release, err := ac.Arrow.RegisterView(recReader, view)
-	if err != nil {
-		return 0, status.Errorf(codes.Internal, "register arrow view: %s", err)
-	}
-	defer release()
-	defer func() {
-		// Even after a cancel. In an aborted transaction it fails, and the
-		// rollback removes the view.
-		_, _ = ac.ExecContext(context.WithoutCancel(ctx), "DROP VIEW IF EXISTS "+view)
-	}()
-
-	n, err := ac.ExecContext(ctx, query)
-	if err != nil {
-		return 0, queryError("ingest error", err)
-	}
-	return n, nil
 }
 
-// ingestAll loops over a MessageReader and ingests each batch using the given SQL.
-func ingestAll(ctx context.Context, ac *engine.ArrowConn, rdr flight.MessageReader, view, insertSQL string) (int64, error) {
-	var totalRows int64
-	for rdr.Next() {
-		rec := rdr.RecordBatch()
-		rec.Retain()
-		n, err := ingestBatch(ctx, ac, rec, view, insertSQL)
-		rec.Release()
-		if err != nil {
-			return totalRows, err
-		}
-		totalRows += n
+// ingestError keeps the status of an error that already has one (the
+// stream's) and makes one for DuckDB's.
+func ingestError(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
 	}
-	if err := rdr.Err(); err != nil {
-		return totalRows, status.Errorf(codes.Internal, "reading ingest stream: %s", err)
-	}
-	return totalRows, nil
+	return queryError("ingest error", err)
 }
 
 // DoPutCommandStatementIngest handles bulk ingestion of Arrow record batches
@@ -836,8 +808,7 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 	defer release()
 
 	target := qualifiedTableName(cmd.GetCatalog(), cmd.GetSchema(), table)
-	view := "__ingest_" + string(genHandle())
-	insertSQL := fmt.Sprintf("INSERT INTO %s SELECT * FROM %s", target, view)
+	insertSQL := fmt.Sprintf("INSERT INTO %s SELECT * FROM %s", target, engine.IngestRows)
 
 	// Ingestion is the one path whose duration is driven by the client's
 	// upload rate rather than by DuckDB, so it is worth separating from the
@@ -848,8 +819,9 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 		attribute.String("db.collection.name", target),
 	))
 	// Named results, so the rows are recorded even on the partial-failure
-	// paths: ingestAll returns what it managed to write alongside its error,
-	// and those rows are committed whether or not the stream finished.
+	// paths: Ingest returns what it managed to write alongside its error,
+	// and in autocommit those rows are committed whether or not the stream
+	// finished.
 	defer func() {
 		span.SetAttributes(attribute.Int64(attrRows, ingested))
 		rowsAffectedAdd(ctx, opIngest, ingested)
@@ -857,46 +829,33 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 		span.End()
 	}()
 
-	ifNotExist := opts.GetIfNotExist()
-	ifExists := opts.GetIfExists()
+	// A schema-only stream still creates the table, so it is created from
+	// the stream's schema rather than from its first batch.
+	schema := rdr.Schema()
+	if schema == nil {
+		return 0, status.Error(codes.InvalidArgument, "ingest stream has no schema")
+	}
 
 	// Handle REPLACE: drop the existing table so it gets re-created from the stream schema.
-	if ifExists == flightsql.TableDefinitionOptionsTableExistsOptionReplace {
+	if opts.GetIfExists() == flightsql.TableDefinitionOptionsTableExistsOptionReplace {
 		if _, err := ac.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", target)); err != nil {
 			return 0, status.Errorf(codes.Internal, "drop table for replace: %s", err)
 		}
 	}
 
-	// For CREATE modes, peek at the first batch and create the table from its schema.
-	if ifNotExist == flightsql.TableDefinitionOptionsTableNotExistOptionCreate {
-		if !rdr.Next() {
-			if err := rdr.Err(); err != nil {
-				return 0, status.Errorf(codes.Internal, "reading ingest stream: %s", err)
-			}
-			return 0, nil // empty stream
-		}
-		firstRec := rdr.RecordBatch()
-		firstRec.Retain()
-		defer firstRec.Release()
-
-		// Create the table structure (empty) from the batch schema.
-		createSQL := fmt.Sprintf(
-			"CREATE TABLE IF NOT EXISTS %s AS SELECT * FROM %s WHERE false", target, view)
-		if _, err := ingestBatch(ctx, ac, firstRec, view, createSQL); err != nil {
-			return 0, err
-		}
-
-		// Insert the first batch's data.
-		n, err := ingestBatch(ctx, ac, firstRec, view, insertSQL)
+	if opts.GetIfNotExist() == flightsql.TableDefinitionOptionsTableNotExistOptionCreate {
+		cols, err := ac.ColumnDefs(schema)
 		if err != nil {
-			return 0, err
+			return 0, ingestError(err)
 		}
-
-		// Insert remaining batches.
-		remaining, err := ingestAll(ctx, ac, rdr, view, insertSQL)
-		return n + remaining, err
+		if _, err := ac.ExecContext(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", target, cols)); err != nil {
+			return 0, queryError("ingest error", err)
+		}
 	}
 
-	// Non-CREATE mode: just INSERT INTO (table must already exist).
-	return ingestAll(ctx, ac, rdr, view, insertSQL)
+	ingested, err = ac.Ingest(ctx, schema, insertSQL, nextBatch(rdr))
+	if err != nil {
+		return ingested, ingestError(err)
+	}
+	return ingested, nil
 }
