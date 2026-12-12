@@ -88,6 +88,7 @@ func (s *DuckFlightSQLSuite) SetupTest() {
 	s.seedSQL(`DROP TABLE IF EXISTS ingest_multi_batch`)
 	s.seedSQL(`DROP TABLE IF EXISTS ingest_replace`)
 	s.seedSQL(`DROP TABLE IF EXISTS ingest_txn`)
+	s.seedSQL(`DROP TABLE IF EXISTS ingest_empty`)
 	s.seedSQL(`DROP TABLE IF EXISTS test_ddl_via_update`)
 	s.seedSQL(`DROP TABLE IF EXISTS fk_child_table`)
 	s.seedSQL(`DROP TABLE IF EXISTS fk_pk_table`)
@@ -1523,6 +1524,39 @@ func (s *DuckFlightSQLSuite) TestBulkIngestCreateAndAppend() {
 	defer reader2.Release()
 	s.True(reader2.Next())
 	s.Equal(int64(5), reader2.RecordBatch().Column(0).(*array.Int64).Value(0))
+}
+
+// TestBulkIngestEmptyStreamCreates: a stream with a schema and no rows
+// still creates the table, with the stream's columns.
+func (s *DuckFlightSQLSuite) TestBulkIngestEmptyStreamCreates() {
+	ctx := context.Background()
+	// Dropped again at the end: the GetTables tests list every table.
+	defer s.seedSQL(`DROP TABLE IF EXISTS ingest_empty`)
+	rec := buildIngestRecords(s.mem, 0)
+	defer rec.Release()
+	rdr, err := array.NewRecordReader(rec.Schema(), nil)
+	s.Require().NoError(err)
+	defer rdr.Release()
+
+	n, err := s.client.ExecuteIngest(ctx, rdr, &flightsql.ExecuteIngestOpts{
+		TableDefinitionOptions: &flightsql.TableDefinitionOptions{
+			IfNotExist: flightsql.TableDefinitionOptionsTableNotExistOptionCreate,
+			IfExists:   flightsql.TableDefinitionOptionsTableExistsOptionAppend,
+		},
+		Table: "ingest_empty",
+	})
+	s.Require().NoError(err)
+	s.Equal(int64(0), n)
+
+	info, err := s.client.Execute(ctx,
+		"SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) "+
+			"FROM information_schema.columns WHERE table_name = 'ingest_empty'")
+	s.Require().NoError(err)
+	reader, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer reader.Release()
+	s.Require().True(reader.Next())
+	s.Equal("id INTEGER, name VARCHAR", reader.RecordBatch().Column(0).ValueStr(0))
 }
 
 func (s *DuckFlightSQLSuite) TestBulkIngestReplace() {

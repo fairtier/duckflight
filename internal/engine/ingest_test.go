@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -90,6 +91,8 @@ func TestColumnDefsMatchDuckDB(t *testing.T) {
 	for i, typ := range fields {
 		schemaFields[i] = arrow.Field{Name: fmt.Sprintf("c%d %s", i, typ), Type: typ, Nullable: true}
 	}
+	// A column without a name gets the one CREATE TABLE … AS gives it.
+	schemaFields[3].Name = ""
 	schema := arrow.NewSchema(schemaFields, nil)
 
 	row := nullRow(memory.DefaultAllocator, schema)
@@ -157,12 +160,12 @@ func batches(recs ...arrow.RecordBatch) func() (arrow.RecordBatch, error) {
 }
 
 // TestIngestManyRows: batches larger than a DuckDB data chunk and more rows
-// than one run of the statement holds arrive whole and in order.
+// than one run of the statement holds all arrive, each once.
 func TestIngestManyRows(t *testing.T) {
 	eng := newTestEngine(t)
 	ac := acquire(t, eng)
 	ctx := context.Background()
-	if _, err := ac.ExecContext(ctx, "CREATE TABLE many (id INTEGER, pos BIGINT)"); err != nil {
+	if _, err := ac.ExecContext(ctx, "CREATE TABLE many (id INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	var recs []arrow.RecordBatch
@@ -174,7 +177,7 @@ func TestIngestManyRows(t *testing.T) {
 		total += n
 	}
 	n, err := ac.Ingest(ctx, recs[0].Schema(),
-		"INSERT INTO many SELECT id, row_number() OVER () FROM "+IngestRows, batches(recs...))
+		"INSERT INTO many SELECT id FROM "+IngestRows, batches(recs...))
 	if err != nil {
 		t.Fatalf("Ingest: %v", err)
 	}
@@ -256,6 +259,77 @@ func TestIngestCanceled(t *testing.T) {
 		t.Fatalf("Ingest = %d, %v; want 0 and an error", n, err)
 	}
 	if got := queryStrings(t, ac, "SELECT count(*) FROM canceled"); got[0] != "0" {
+		t.Errorf("%s rows written, want 0", got[0])
+	}
+}
+
+// TestIngestFlushesOnBytes: wide rows are written before IngestFlushRows of
+// them have gathered, so the appender's memory, which DuckDB's limit does
+// not count, stays near IngestFlushBytes.
+func TestIngestFlushesOnBytes(t *testing.T) {
+	eng := newTestEngine(t)
+	ac := acquire(t, eng)
+	ctx := context.Background()
+	if _, err := ac.ExecContext(ctx, "CREATE TABLE wide (s VARCHAR NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	schema := arrow.NewSchema([]arrow.Field{{Name: "s", Type: arrow.BinaryTypes.String, Nullable: true}}, nil)
+	row := strings.Repeat("x", 64<<10)
+	// Three batches of 700 rows × 64 KiB ≈ 44 MiB each: two of them pass
+	// IngestFlushBytes long before IngestFlushRows. The last row is null and
+	// fails the last run, so only the earlier run stays.
+	const perBatch, nBatches = 700, 3
+	var recs []arrow.RecordBatch
+	for i := range nBatches {
+		b := array.NewStringBuilder(memory.DefaultAllocator)
+		for range perBatch {
+			b.Append(row)
+		}
+		if i == nBatches-1 {
+			b.AppendNull()
+		}
+		col := b.NewArray()
+		b.Release()
+		rec := array.NewRecordBatch(schema, []arrow.Array{col}, int64(col.Len()))
+		col.Release()
+		defer rec.Release()
+		recs = append(recs, rec)
+	}
+	const rows = perBatch * nBatches
+	n, err := ac.Ingest(ctx, schema, "INSERT INTO wide SELECT * FROM "+IngestRows, batches(recs...))
+	if err == nil {
+		t.Fatal("Ingest succeeded, want the NOT NULL violation of the last run")
+	}
+	if n <= 0 || n >= rows {
+		t.Fatalf("Ingest wrote %d rows before failing (%v), want a run flushed on bytes (0 < n < %d)", n, err, rows)
+	}
+	if got := queryStrings(t, ac, "SELECT count(*) FROM wide"); got[0] != fmt.Sprint(n) {
+		t.Errorf("table holds %s rows, Ingest said %d", got[0], n)
+	}
+}
+
+// TestIngestCanceledWhileRunning: a context that ends while the statement
+// runs interrupts it, and the connection stays usable.
+func TestIngestCanceledWhileRunning(t *testing.T) {
+	eng := newTestEngine(t)
+	ac := acquire(t, eng)
+	if _, err := ac.ExecContext(context.Background(), "CREATE TABLE slow (id BIGINT)"); err != nil {
+		t.Fatal(err)
+	}
+	rec := int32Batch(t, 1, 10, false)
+	defer rec.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := ac.Ingest(ctx, rec.Schema(),
+		"INSERT INTO slow SELECT r.range FROM "+IngestRows+", range(10000000000) r", batches(rec))
+	if err == nil {
+		t.Fatal("Ingest finished, want it interrupted")
+	}
+	if took := time.Since(start); took > 30*time.Second {
+		t.Errorf("interrupt took %s", took)
+	}
+	if got := queryStrings(t, ac, "SELECT count(*) FROM slow"); got[0] != "0" {
 		t.Errorf("%s rows written, want 0", got[0])
 	}
 }

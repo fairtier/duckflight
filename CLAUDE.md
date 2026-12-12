@@ -259,9 +259,14 @@ The appender takes DML only, so a new table is created first with
 `CREATE TABLE IF NOT EXISTS <target> (<ColumnDefs>)`: the types are DuckDB's
 own conversion of the Arrow schema, spelled out by `typename.go`;
 `TestColumnDefsMatchDuckDB` holds them equal to `CREATE TABLE … AS` over the
-view. The statement runs every `IngestFlushRows` (102,400) rows, below
-DuckDB's own appender flush size so the returned count stays exact, and once
-at the end — one Iceberg commit per run, not per Arrow batch.
+view. The statement runs about every `IngestFlushRows` (102,400) rows, below
+DuckDB's own appender flush size so the returned count stays exact, or
+`IngestFlushBytes` (64 MiB of Arrow data), whichever comes first, and once at
+the end — one Iceberg commit per run, not per Arrow batch. The byte cap is not
+optional: the appender's rows live in DuckDB's default allocator, outside
+`memory_limit` and unable to spill, so a row cap alone let wide rows grow the
+process far past the limit. The statement is bound only when it first runs,
+so a missing target table shows up there, not on the first batch.
 
 **Prepared statements.** Query-string-based with bind parameters applied at
 execute time (`DoGetPreparedStatement` binds the last parameter row through

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/arrow/util"
 	bindings "github.com/duckdb/duckdb-go-bindings"
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/duckdb/duckdb-go/v2/mapping"
@@ -41,7 +43,8 @@ var errIngestAppender = errors.New("the ingest appender failed without saying wh
 // explicit transaction it writes to no database but stmt's target — DuckDB
 // lets a transaction write to only one.
 //
-// stmt runs once per [IngestFlushRows] rows and once more for the rest, so
+// stmt runs once about every [IngestFlushRows] rows or [IngestFlushBytes]
+// bytes, whichever comes first, and once more for the rest, so
 // a large ingest into an Iceberg table makes a commit per run rather than
 // per batch, and the server holds at most that many rows at a time. In
 // autocommit each run commits on its own: when a later run fails, the rows
@@ -75,6 +78,12 @@ func (ac *ArrowConn) Ingest(ctx context.Context, schema *arrow.Schema, stmt stri
 	})
 	return written, err
 }
+
+// IngestFlushBytes caps the Arrow bytes [ArrowConn.Ingest] gathers before
+// it runs its statement. DuckDB's appender keeps them in memory its
+// memory_limit does not count and can't spill, so wide rows must not wait
+// for IngestFlushRows.
+const IngestFlushBytes = 64 << 20
 
 // IngestFlushRows is how many rows [ArrowConn.Ingest] gathers before it runs
 // its statement. It is kept below DuckDB's own appender flush size (100
@@ -118,11 +127,16 @@ func (ac *ArrowConn) ColumnDefs(schema *arrow.Schema) (string, error) {
 		}
 		defer destroyLogicalTypes(types)
 		for i, f := range schema.Fields() {
+			col := f.Name
+			if col == "" {
+				// What CREATE TABLE … AS names an unnamed Arrow column.
+				col = fmt.Sprintf("v%d", i)
+			}
 			name, err := typeName(types[i])
 			if err != nil {
-				return fmt.Errorf("column %s: %w", quoteIdent(f.Name), err)
+				return fmt.Errorf("column %s: %w", quoteIdent(col), err)
 			}
-			defs = append(defs, quoteIdent(f.Name)+" "+name)
+			defs = append(defs, quoteIdent(col)+" "+name)
 		}
 		return nil
 	})
@@ -135,8 +149,10 @@ type ingester struct {
 	conn     mapping.Connection
 	schema   bindings.ArrowConvertedSchema
 	appender bindings.Appender
-	// pending counts rows appended since the statement last ran.
-	pending int64
+	// pending counts rows appended since the statement last ran, and
+	// pendingBytes their approximate Arrow size.
+	pending      int64
+	pendingBytes int64
 }
 
 func newIngester(conn mapping.Connection, schema *arrow.Schema, stmt string) (*ingester, error) {
@@ -191,9 +207,17 @@ func destroyLogicalTypes(types []bindings.LogicalType) {
 }
 
 // append hands rec to the appender in slices a DuckDB data chunk can hold,
-// running the statement whenever [IngestFlushRows] rows have gathered.
+// running the statement whenever [IngestFlushRows] rows or
+// [IngestFlushBytes] bytes have gathered.
 func (in *ingester) append(ctx context.Context, rec arrow.RecordBatch, written *int64) error {
 	size := int64(duckdb.GetDataChunkCapacity())
+	// The appender holds its rows outside DuckDB's memory limit, so they
+	// are counted in bytes as well. A slice shares its batch's buffers, so
+	// each is charged its share of the batch's size.
+	var bytesPerRow float64
+	if rec.NumRows() > 0 {
+		bytesPerRow = float64(util.TotalRecordSize(rec)) / float64(rec.NumRows())
+	}
 	for off := int64(0); off < rec.NumRows(); off += size {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -212,7 +236,8 @@ func (in *ingester) append(ctx context.Context, rec arrow.RecordBatch, written *
 			return appenderError(in.appender)
 		}
 		in.pending += n
-		if in.pending >= IngestFlushRows {
+		in.pendingBytes += int64(bytesPerRow * float64(n))
+		if in.pending >= IngestFlushRows || in.pendingBytes >= IngestFlushBytes {
 			if err := in.flush(ctx, written); err != nil {
 				return err
 			}
@@ -226,17 +251,22 @@ func (in *ingester) flush(ctx context.Context, written *int64) error {
 	if in.pending == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if in.interruptible(ctx, func() bindings.State { return bindings.AppenderFlush(in.appender) }) == bindings.StateError {
 		return errors.Join(ctx.Err(), appenderError(in.appender))
 	}
 	*written += in.pending
-	in.pending = 0
+	in.pending, in.pendingBytes = 0, 0
 	return nil
 }
 
 // interruptible runs fn, interrupting the connection when ctx ends first.
-// It waits for the watcher to finish before returning, so a late interrupt
-// can't land on the connection's next statement.
+// The interrupt is repeated until fn returns, as duckdb-go does, because
+// DuckDB clears it when the statement's transaction begins. fn returning
+// at the moment ctx ends can still leave one interrupt behind for the
+// connection's next statement.
 func (in *ingester) interruptible(ctx context.Context, fn func() bindings.State) bindings.State {
 	done := make(chan struct{})
 	watched := make(chan struct{})
@@ -244,8 +274,18 @@ func (in *ingester) interruptible(ctx context.Context, fn func() bindings.State)
 		defer close(watched)
 		select {
 		case <-ctx.Done():
-			bindings.Interrupt(in.conn)
 		case <-done:
+			return
+		}
+		tick := time.NewTicker(interruptRepeat)
+		defer tick.Stop()
+		for {
+			bindings.Interrupt(in.conn)
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+			}
 		}
 	}()
 	state := fn()
@@ -253,6 +293,8 @@ func (in *ingester) interruptible(ctx context.Context, fn func() bindings.State)
 	<-watched
 	return state
 }
+
+const interruptRepeat = 500 * time.Millisecond
 
 // close destroys the appender without running the statement over what is
 // left in it: destroying an appender flushes it, so it is cleared first.

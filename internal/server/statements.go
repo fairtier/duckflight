@@ -782,7 +782,7 @@ func ingestError(err error) error {
 }
 
 // DoPutCommandStatementIngest handles bulk ingestion of Arrow record batches
-// into a target table via DuckDB's Arrow view registration.
+// into a target table through DuckDB's query appender ([engine.ArrowConn.Ingest]).
 func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 	ctx context.Context,
 	cmd flightsql.StatementIngest,
@@ -836,6 +836,13 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 		return 0, status.Error(codes.InvalidArgument, "ingest stream has no schema")
 	}
 
+	// The columns are worked out first, so a schema DuckDB can't read
+	// fails before REPLACE has dropped anything.
+	cols, err := ac.ColumnDefs(schema)
+	if err != nil {
+		return 0, ingestError(err)
+	}
+
 	// Handle REPLACE: drop the existing table so it gets re-created from the stream schema.
 	if opts.GetIfExists() == flightsql.TableDefinitionOptionsTableExistsOptionReplace {
 		if _, err := ac.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", target)); err != nil {
@@ -844,10 +851,6 @@ func (s *DuckFlightSQLServer) DoPutCommandStatementIngest(
 	}
 
 	if opts.GetIfNotExist() == flightsql.TableDefinitionOptionsTableNotExistOptionCreate {
-		cols, err := ac.ColumnDefs(schema)
-		if err != nil {
-			return 0, ingestError(err)
-		}
 		if _, err := ac.ExecContext(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", target, cols)); err != nil {
 			return 0, queryError("ingest error", err)
 		}

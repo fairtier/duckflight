@@ -36,13 +36,14 @@ type lakeStack struct {
 	s3Endpoint string
 }
 
-// startLakeStack starts the lake and fails t if it doesn't come up. The
-// caller calls terminate.
+// startLakeStack starts the lake and fails t if it doesn't come up. It is
+// terminated when t's test ends, including when the setup fails halfway.
 func startLakeStack(t *testing.T) *lakeStack {
 	t.Helper()
 	ctx := context.Background()
 	req := require.New(t)
 	l := &lakeStack{}
+	t.Cleanup(l.terminate)
 
 	// 1. Docker network
 	nw, err := network.New(ctx)
@@ -178,7 +179,8 @@ func startLakeStack(t *testing.T) *lakeStack {
 	return l
 }
 
-// terminate stops what startLakeStack started, whatever got that far.
+// terminate stops what startLakeStack started, whatever got that far. It
+// is safe to call more than once.
 func (l *lakeStack) terminate() {
 	if l == nil {
 		return
@@ -186,18 +188,23 @@ func (l *lakeStack) terminate() {
 	ctx := context.Background()
 	if l.lakekeeperC != nil {
 		_ = l.lakekeeperC.Terminate(ctx)
+		l.lakekeeperC = nil
 	}
 	if l.migrateC != nil {
 		_ = l.migrateC.Terminate(ctx)
+		l.migrateC = nil
 	}
 	if l.minioC != nil {
 		_ = l.minioC.Terminate(ctx)
+		l.minioC = nil
 	}
 	if l.postgresC != nil {
 		_ = l.postgresC.Terminate(ctx)
+		l.postgresC = nil
 	}
 	if l.network != nil {
 		_ = l.network.Remove(ctx)
+		l.network = nil
 	}
 }
 
