@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -44,6 +44,9 @@ var pyConftest string
 //go:embed python/test_sqlalchemy.py
 var pyTestSQLAlchemy string
 
+//go:embed python/test_ingest.py
+var pyTestIngest string
+
 // ---------------------------------------------------------------------------
 // Suite
 // ---------------------------------------------------------------------------
@@ -54,6 +57,13 @@ type SQLAlchemySuite struct {
 	server flight.Server
 	client *flightsql.Client
 	port   int
+
+	// A second DuckFlight with an Iceberg catalog attached as its default
+	// database, as on every workspace, for the tests that need one.
+	lake       *lakeStack
+	lakeSrv    *duckserver.DuckFlightSQLServer
+	lakeServer flight.Server
+	lakePort   int
 }
 
 func TestSQLAlchemySuite(t *testing.T) {
@@ -99,7 +109,7 @@ func (s *SQLAlchemySuite) SetupSuite() {
 	go func() { _ = s.server.Serve() }()
 
 	addr := s.server.Addr().String()
-	_, portStr, err := splitHostPort(addr)
+	_, portStr, err := net.SplitHostPort(addr)
 	s.Require().NoError(err, "addr=%s", addr)
 	s.port, err = strconv.Atoi(portStr)
 	s.Require().NoError(err)
@@ -110,6 +120,32 @@ func (s *SQLAlchemySuite) SetupSuite() {
 		CREATE OR REPLACE TABLE sqla_seed (id INT, name VARCHAR);
 		INSERT INTO sqla_seed VALUES (1, 'first'), (2, 'second'), (3, 'third');
 	`))
+
+	// 3. The lake-attached server, behind the same login. Booted after the
+	//    seed, because SeedSQL runs on the server created last.
+	s.lake = startLakeStack(s.T())
+	s.lakeSrv, err = duckserver.New(&config.Config{
+		MemoryLimit:      "512MB",
+		MaxThreads:       2,
+		QueryTimeout:     "5m",
+		PoolSize:         8,
+		IcebergEndpoint:  s.lake.catalogURL,
+		IcebergWarehouse: warehouseName,
+		S3Endpoint:       s.lake.s3Endpoint,
+		S3AccessKey:      minioUser,
+		S3SecretKey:      minioPassword,
+		S3Region:         "local-01",
+		S3URLStyle:       "path",
+	})
+	s.Require().NoError(err)
+	s.lakeServer = flight.NewServerWithMiddleware(middlewares)
+	s.lakeServer.RegisterFlightService(flightsql.NewFlightServer(s.lakeSrv))
+	s.Require().NoError(s.lakeServer.Init("0.0.0.0:0"))
+	go func() { _ = s.lakeServer.Serve() }()
+	_, portStr, err = net.SplitHostPort(s.lakeServer.Addr().String())
+	s.Require().NoError(err)
+	s.lakePort, err = strconv.Atoi(portStr)
+	s.Require().NoError(err)
 }
 
 func (s *SQLAlchemySuite) TearDownSuite() {
@@ -119,6 +155,13 @@ func (s *SQLAlchemySuite) TearDownSuite() {
 	if s.server != nil {
 		s.server.Shutdown()
 	}
+	if s.lakeServer != nil {
+		s.lakeServer.Shutdown()
+	}
+	if s.lakeSrv != nil {
+		_ = s.lakeSrv.Close()
+	}
+	s.lake.terminate()
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +198,7 @@ pytest -v --tb=short --color=no` + pytestFilter + `
 		Env: map[string]string{
 			"DUCKFLIGHT_HOST":               "127.0.0.1",
 			"DUCKFLIGHT_PORT":               strconv.Itoa(s.port),
+			"DUCKFLIGHT_LAKE_PORT":          strconv.Itoa(s.lakePort),
 			"DUCKFLIGHT_USER":               testAuthUser,
 			"DUCKFLIGHT_PASSWORD":           testAuthPass,
 			"PIP_DISABLE_PIP_VERSION_CHECK": "1",
@@ -175,6 +219,11 @@ pytest -v --tb=short --color=no` + pytestFilter + `
 			{
 				Reader:            strings.NewReader(pyTestSQLAlchemy),
 				ContainerFilePath: "/tests/test_sqlalchemy.py",
+				FileMode:          0o644,
+			},
+			{
+				Reader:            strings.NewReader(pyTestIngest),
+				ContainerFilePath: "/tests/test_ingest.py",
 				FileMode:          0o644,
 			},
 		},
@@ -200,13 +249,4 @@ pytest -v --tb=short --color=no` + pytestFilter + `
 	}
 
 	s.Equal(0, state.ExitCode, "pytest failed (exit %d)", state.ExitCode)
-}
-
-// splitHostPort splits an "addr:port" string. Works for IPv4 and "[::]:port".
-func splitHostPort(addr string) (host, port string, err error) {
-	idx := strings.LastIndex(addr, ":")
-	if idx < 0 {
-		return "", "", fmt.Errorf("no port in %q", addr)
-	}
-	return addr[:idx], addr[idx+1:], nil
 }

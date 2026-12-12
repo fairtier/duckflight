@@ -22,7 +22,7 @@ import (
 // DoGetTables that occurs when:
 //
 //  1. A table is created via bulk ingest (DoPutCommandStatementIngest), which
-//     uses Arrow.RegisterView internally
+//     used Arrow.RegisterView internally then (it now uses a query appender)
 //  2. DoGetTables with IncludeSchema=true iterates ALL tables and runs
 //     "SELECT * FROM <table> LIMIT 0" on each, including the ingested table
 //

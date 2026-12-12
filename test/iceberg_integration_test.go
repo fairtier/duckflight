@@ -3,12 +3,8 @@
 package duckflight_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -23,11 +19,6 @@ import (
 	"github.com/fairtier/duckflight/internal/config"
 	duckserver "github.com/fairtier/duckflight/internal/server"
 	"github.com/stretchr/testify/suite"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/modules/minio"
-	"github.com/testcontainers/testcontainers-go/modules/postgres"
-	"github.com/testcontainers/testcontainers-go/network"
-	"github.com/testcontainers/testcontainers-go/wait"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -57,151 +48,14 @@ type IcebergSuite struct {
 	// authServer serves the same DuckFlight server behind the auth
 	// middleware, so the read-only credential can be exercised against the
 	// lake. roClient presents the read-only token.
-	authServer  flight.Server
-	roClient    *flightsql.Client
-	mem         *memory.CheckedAllocator
-	network     *testcontainers.DockerNetwork
-	postgresC   *postgres.PostgresContainer
-	minioC      *minio.MinioContainer
-	migrateC    testcontainers.Container
-	lakekeeperC testcontainers.Container
-	catalogURL  string
-	warehouseID string
+	authServer flight.Server
+	roClient   *flightsql.Client
+	mem        *memory.CheckedAllocator
+	lake       *lakeStack
 }
 
 func (s *IcebergSuite) SetupSuite() {
-	ctx := context.Background()
-
-	// 1. Docker network
-	nw, err := network.New(ctx)
-	s.Require().NoError(err)
-	s.network = nw
-
-	// 2. PostgreSQL (via module)
-	s.postgresC, err = postgres.Run(
-		ctx,
-		"postgres:17",
-		postgres.WithDatabase(pgDB),
-		postgres.WithUsername(pgUser),
-		postgres.WithPassword(pgPassword),
-		network.WithNetwork([]string{"postgres"}, nw),
-	)
-	s.Require().NoError(err)
-
-	// 3. Object storage: Silo, the community continuation of the MinIO
-	// server on its last Apache-2.0 lineage, run through the MinIO module
-	// (its entrypoint maps the module's `server /data` onto `silo`).
-	//
-	// Not MinIO itself: `minio/minio` on Docker Hub answers anonymous pulls
-	// with 401 since 2026-09, and quay.io's `quay.io/minio/minio` and
-	// `quay.io/minio/mc` followed, so both images failed every test in this
-	// suite with "unauthorized". Pinned, because an unpinned tag is how a
-	// test starts failing without anything in this repo changing.
-	s.minioC, err = minio.Run(
-		ctx,
-		siloImage,
-		minio.WithUsername(minioUser),
-		minio.WithPassword(minioPassword),
-		network.WithNetwork([]string{"minio"}, nw),
-	)
-	s.Require().NoError(err)
-
-	// Create the bucket with the client Silo bundles, rather than a separate
-	// client image.
-	code, out, err := s.minioC.Exec(ctx, []string{"sh", "-c", fmt.Sprintf(
-		"mcli alias set local http://127.0.0.1:9000 %s %s && mcli mb --ignore-existing local/%s",
-		minioUser, minioPassword, minioBucket,
-	)})
-	s.Require().NoError(err)
-	if code != 0 {
-		msg, _ := io.ReadAll(out)
-		s.Require().Failf("bucket creation failed", "exit %d: %s", code, msg)
-	}
-
-	// Get MinIO container IP — reachable from both host (Docker bridge) and containers.
-	minioInspect, err := s.minioC.Inspect(ctx)
-	s.Require().NoError(err)
-	minioIP := minioInspect.NetworkSettings.Networks[nw.Name].IPAddress
-	s.Require().True(minioIP.IsValid(), "could not determine MinIO container IP")
-	minioEndpoint := fmt.Sprintf("http://%s:9000", minioIP)
-
-	// 4. Lakekeeper migrate (one-shot)
-	pgConnStr := fmt.Sprintf("postgresql://%s:%s@postgres:5432/%s", pgUser, pgPassword, pgDB)
-	s.migrateC, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:    "quay.io/lakekeeper/catalog:latest-main",
-		Networks: []string{nw.Name},
-		Env: map[string]string{
-			"LAKEKEEPER__PG_DATABASE_URL_READ":  pgConnStr,
-			"LAKEKEEPER__PG_DATABASE_URL_WRITE": pgConnStr,
-		},
-		Cmd:        []string{"migrate"},
-		WaitingFor: wait.ForExit().WithExitTimeout(60 * time.Second),
-		Started:    true,
-	})
-	s.Require().NoError(err)
-
-	// 5. Lakekeeper serve
-	s.lakekeeperC, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        "quay.io/lakekeeper/catalog:latest-main",
-		ExposedPorts: []string{"8181/tcp"},
-		Networks:     []string{nw.Name},
-		NetworkAliases: map[string][]string{
-			nw.Name: {"lakekeeper"},
-		},
-		Env: map[string]string{
-			"LAKEKEEPER__PG_DATABASE_URL_READ":  pgConnStr,
-			"LAKEKEEPER__PG_DATABASE_URL_WRITE": pgConnStr,
-		},
-		Cmd:        []string{"serve"},
-		WaitingFor: wait.ForHTTP("/health").WithPort("8181/tcp").WithStartupTimeout(60 * time.Second),
-		Started:    true,
-	})
-	s.Require().NoError(err)
-
-	catalogHost, err := s.lakekeeperC.Host(ctx)
-	s.Require().NoError(err)
-	catalogPort, err := s.lakekeeperC.MappedPort(ctx, "8181/tcp")
-	s.Require().NoError(err)
-	catalogBase := fmt.Sprintf("http://%s:%s", catalogHost, catalogPort.Port())
-	s.catalogURL = catalogBase + "/catalog"
-
-	// 6. Bootstrap Lakekeeper
-	s.httpPost(catalogBase+"/management/v1/bootstrap", map[string]any{
-		"accept-terms-of-use": true,
-	})
-
-	// 7. Create warehouse with S3-compat storage profile pointing to MinIO.
-	// No credential vending (sts-enabled=false, remote-signing-enabled=false):
-	// DuckDB must supply its own S3 credentials.
-	whResp := s.httpPost(catalogBase+"/management/v1/warehouse", map[string]any{
-		"warehouse-name": warehouseName,
-		"storage-profile": map[string]any{
-			"type":                   "s3",
-			"bucket":                 minioBucket,
-			"endpoint":               minioEndpoint,
-			"region":                 "local-01",
-			"path-style-access":      true,
-			"flavor":                 "s3-compat",
-			"sts-enabled":            false,
-			"remote-signing-enabled": false,
-		},
-		"storage-credential": map[string]any{
-			"type":                  "s3",
-			"credential-type":       "access-key",
-			"aws-access-key-id":     minioUser,
-			"aws-secret-access-key": minioPassword,
-		},
-	})
-	var whResult struct {
-		WarehouseID string `json:"warehouse-id"`
-	}
-	s.Require().NoError(json.Unmarshal(whResp, &whResult))
-	s.Require().NotEmpty(whResult.WarehouseID, "warehouse-id missing from response")
-	s.warehouseID = whResult.WarehouseID
-
-	// 8. Deliberately no `default` namespace: nothing in a real deployment
-	// creates one, and a suite that pre-created it hid the bug
-	// TestIceberg_MissingTableKeepsPoolAlive guards. DuckFlight creates it.
+	s.lake = startLakeStack(s.T())
 
 	// 9. Boot DuckFlight server with Iceberg catalog attached.
 	// S3 credentials are passed so DuckDB can read/write data files in MinIO.
@@ -210,10 +64,10 @@ func (s *IcebergSuite) SetupSuite() {
 		MaxThreads:       2,
 		QueryTimeout:     "30s",
 		PoolSize:         poolSize,
-		IcebergEndpoint:  s.catalogURL,
+		IcebergEndpoint:  s.lake.catalogURL,
 		IcebergWarehouse: warehouseName,
 		// No OAuth2 — Lakekeeper runs without auth in tests
-		S3Endpoint:  net.JoinHostPort(minioIP.String(), "9000"),
+		S3Endpoint:  s.lake.s3Endpoint,
 		S3AccessKey: minioUser,
 		S3SecretKey: minioPassword,
 		S3Region:    "local-01",
@@ -260,8 +114,6 @@ func (s *IcebergSuite) SetupSuite() {
 }
 
 func (s *IcebergSuite) TearDownSuite() {
-	ctx := context.Background()
-
 	if s.client != nil {
 		_ = s.client.Close()
 	}
@@ -277,21 +129,7 @@ func (s *IcebergSuite) TearDownSuite() {
 	if s.srv != nil {
 		_ = s.srv.Close()
 	}
-	if s.lakekeeperC != nil {
-		_ = s.lakekeeperC.Terminate(ctx)
-	}
-	if s.migrateC != nil {
-		_ = s.migrateC.Terminate(ctx)
-	}
-	if s.minioC != nil {
-		_ = s.minioC.Terminate(ctx)
-	}
-	if s.postgresC != nil {
-		_ = s.postgresC.Terminate(ctx)
-	}
-	if s.network != nil {
-		_ = s.network.Remove(ctx)
-	}
+	s.lake.terminate()
 }
 
 func (s *IcebergSuite) SetupTest() {
@@ -306,23 +144,6 @@ func (s *IcebergSuite) TearDownTest() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-func (s *IcebergSuite) httpPost(url string, body any) []byte {
-	s.T().Helper()
-	data, err := json.Marshal(body)
-	s.Require().NoError(err)
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(data))
-	s.Require().NoError(err)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	s.Require().NoError(err)
-	respBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	s.Require().True(resp.StatusCode >= 200 && resp.StatusCode < 300,
-		"POST %s returned %d: %s", url, resp.StatusCode, string(respBody))
-	return respBody
-}
 
 func (s *IcebergSuite) execQuery(query string) []arrow.RecordBatch {
 	ctx := context.Background()
@@ -556,7 +377,7 @@ func (s *IcebergSuite) TestIceberg_FormatVersion2() {
 	s.Require().NoError(err)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		s.catalogURL+"/v1/"+s.warehouseID+"/namespaces/default/tables/"+table, nil)
+		s.lake.catalogURL+"/v1/"+s.lake.warehouseID+"/namespaces/default/tables/"+table, nil)
 	s.Require().NoError(err)
 	resp, err := http.DefaultClient.Do(req)
 	s.Require().NoError(err)
@@ -693,6 +514,113 @@ func (s *IcebergSuite) TestIceberg_DescribedParameters() {
 			s.EqualValues(1, rdr.RecordBatch().NumRows())
 			s.Equal("124567900.123457001 2024-02-29 01:02:03.004", rdr.RecordBatch().Column(0).ValueStr(0))
 		})
+}
+
+// TestIceberg_BulkIngest: ADBC bulk ingest (DoPut CommandStatementIngest)
+// writes to every kind of target while the lake is the default database —
+// unqualified and qualified lake tables, a table in DuckDB's own memory
+// database, in autocommit and inside a Flight transaction. It used to fail
+// for all of them: the rows were exposed through a view, and DuckDB creates
+// that view in the default database, which the Iceberg catalog refuses.
+func (s *IcebergSuite) TestIceberg_BulkIngest() {
+	ctx := context.Background()
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	ingest := func(catalog, schemaName, table string, opts *flightsql.TableDefinitionOptions,
+		txn flightsql.Transaction, rows ...string,
+	) (int64, error) {
+		var recs []arrow.RecordBatch
+		for _, js := range rows {
+			rec, _, err := array.RecordFromJSON(s.mem, schema, strings.NewReader(js))
+			s.Require().NoError(err)
+			defer rec.Release()
+			recs = append(recs, rec)
+		}
+		rdr, err := array.NewRecordReader(schema, recs)
+		s.Require().NoError(err)
+		defer rdr.Release()
+		req := &flightsql.ExecuteIngestOpts{Table: table, TableDefinitionOptions: opts, TransactionId: txn}
+		if catalog != "" {
+			req.Catalog = &catalog
+		}
+		if schemaName != "" {
+			req.Schema = &schemaName
+		}
+		return s.client.ExecuteIngest(ctx, rdr, req)
+	}
+	create := &flightsql.TableDefinitionOptions{
+		IfNotExist: flightsql.TableDefinitionOptionsTableNotExistOptionCreate,
+		IfExists:   flightsql.TableDefinitionOptionsTableExistsOptionAppend,
+	}
+	appendOnly := &flightsql.TableDefinitionOptions{
+		IfNotExist: flightsql.TableDefinitionOptionsTableNotExistOptionFail,
+		IfExists:   flightsql.TableDefinitionOptionsTableExistsOptionAppend,
+	}
+	replace := &flightsql.TableDefinitionOptions{
+		IfNotExist: flightsql.TableDefinitionOptionsTableNotExistOptionCreate,
+		IfExists:   flightsql.TableDefinitionOptionsTableExistsOptionReplace,
+	}
+	scalar := func(query string) string {
+		recs := s.execQuery(query)
+		defer releaseRecs(recs)
+		s.Require().Len(recs, 1, query)
+		return recs[0].Column(0).ValueStr(0)
+	}
+
+	for _, tc := range []struct{ name, catalog, schema, table, qualified string }{
+		{"lake unqualified", "", "", "ingest_lake", `lake."default".ingest_lake`},
+		{"lake qualified", "lake", "default", "ingest_lake_q", `lake."default".ingest_lake_q`},
+		{"memory", "memory", "main", "ingest_mem", "memory.main.ingest_mem"},
+	} {
+		s.Run(tc.name, func() {
+			n, err := ingest(tc.catalog, tc.schema, tc.table, create, nil,
+				`[{"id": 1, "name": "a"}, {"id": 2, "name": null}]`, `[{"id": 3, "name": "c"}]`)
+			s.Require().NoError(err)
+			s.EqualValues(3, n)
+
+			n, err = ingest(tc.catalog, tc.schema, tc.table, appendOnly, nil, `[{"id": 4, "name": "d"}]`)
+			s.Require().NoError(err)
+			s.EqualValues(1, n)
+			s.Equal("4 10 a,c,d", scalar(
+				"SELECT count(*) || ' ' || sum(id) || ' ' || string_agg(name, ',' ORDER BY id) FROM "+tc.qualified))
+
+			n, err = ingest(tc.catalog, tc.schema, tc.table, replace, nil, `[{"id": 7, "name": "g"}]`)
+			s.Require().NoError(err)
+			s.EqualValues(1, n)
+			s.Equal("1 7", scalar("SELECT count(*) || ' ' || sum(id) FROM "+tc.qualified))
+
+			// Inside a Flight transaction: rolled back, then committed.
+			for _, commit := range []bool{false, true} {
+				tx, err := s.client.BeginTransaction(ctx)
+				s.Require().NoError(err)
+				n, err = ingest(tc.catalog, tc.schema, tc.table, appendOnly, tx.ID(), `[{"id": 8, "name": "h"}]`)
+				s.Require().NoError(err)
+				s.EqualValues(1, n)
+				if commit {
+					s.Require().NoError(tx.Commit(ctx))
+				} else {
+					s.Require().NoError(tx.Rollback(ctx))
+				}
+			}
+			s.Equal("2 15", scalar("SELECT count(*) || ' ' || sum(id) FROM "+tc.qualified))
+		})
+	}
+
+	// A transaction that already wrote to the lake can still ingest into it:
+	// nothing the ingest does touches another database.
+	s.Run("after a write in the same transaction", func() {
+		tx, err := s.client.BeginTransaction(ctx)
+		s.Require().NoError(err)
+		_, err = tx.ExecuteUpdate(ctx, "INSERT INTO ingest_lake VALUES (20, 't')")
+		s.Require().NoError(err)
+		n, err := ingest("", "", "ingest_lake", appendOnly, tx.ID(), `[{"id": 21, "name": "u"}]`)
+		s.Require().NoError(err)
+		s.EqualValues(1, n)
+		s.Require().NoError(tx.Commit(ctx))
+		s.Equal("4 56", scalar("SELECT count(*) || ' ' || sum(id) FROM ingest_lake"))
+	})
 }
 
 // ---------------------------------------------------------------------------
