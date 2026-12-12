@@ -79,9 +79,9 @@ func (ac *ArrowConn) Ingest(ctx context.Context, schema *arrow.Schema, stmt stri
 }
 
 // IngestFlushBytes caps the bytes [ArrowConn.Ingest] gathers before it runs
-// its statement, counted as the rows expand (see expandedSize). DuckDB's appender keeps them in memory its
-// memory_limit does not count and can't spill, so wide rows must not wait
-// for IngestFlushRows.
+// its statement, counted as the rows expand (see expandedSize). DuckDB's
+// appender keeps them in memory its memory_limit does not count and can't
+// spill, so wide rows must not wait for IngestFlushRows.
 const IngestFlushBytes = 64 << 20
 
 // IngestFlushRows is how many rows [ArrowConn.Ingest] gathers before it runs
@@ -350,8 +350,20 @@ func valueSize(a arrow.Array, i int) int64 {
 		return 0
 	}
 	switch a := a.(type) {
+	case array.ExtensionArray: // JSON, UUID, opaque, geoarrow …
+		return valueSize(a.Storage(), i)
 	case *array.Dictionary:
-		return valueSize(a.Dictionary(), a.GetValueIndex(i))
+		// Bounds-checked: the indices come from the client, and DuckDB's
+		// reader is the one to refuse a bad one, not a Go panic here.
+		idx := a.GetValueIndex(i)
+		if idx < 0 || idx >= a.Dictionary().Len() {
+			return valueOverhead
+		}
+		return valueSize(a.Dictionary(), idx)
+	case *array.SparseUnion:
+		return valueSize(a.Field(a.ChildID(i)), i)
+	case *array.DenseUnion:
+		return valueSize(a.Field(a.ChildID(i)), int(a.ValueOffset(i)))
 	case *array.RunEndEncoded:
 		return valueSize(a.Values(), a.GetPhysicalIndex(i))
 	case array.StringLike:

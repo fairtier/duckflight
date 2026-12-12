@@ -376,3 +376,67 @@ func TestIngestFlushesOnDictionaryBytes(t *testing.T) {
 		t.Fatalf("Ingest wrote no rows before failing (%v): the dictionary slipped past the byte cap", err)
 	}
 }
+
+// TestExpandedSize: every layout is charged at least the data its values
+// hold, whole or sliced, and a bad dictionary index costs no panic.
+func TestExpandedSize(t *testing.T) {
+	mem := memory.DefaultAllocator
+	doc := `"` + strings.Repeat("j", 10<<10) + `"`
+	jsonType, err := extensions.NewJSONType(arrow.BinaryTypes.String)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jb := array.NewExtensionBuilder(mem, jsonType)
+	defer jb.Release()
+	sb := jb.StorageBuilder().(*array.StringBuilder)
+	for range 3 {
+		sb.Append(doc)
+	}
+	jsonCol := jb.NewArray()
+	defer jsonCol.Release()
+
+	strs := array.NewStringBuilder(mem)
+	defer strs.Release()
+	for range 3 {
+		strs.Append(doc)
+	}
+	strCol := strs.NewArray()
+	defer strCol.Release()
+	ints := array.NewInt8Builder(mem)
+	defer ints.Release()
+	ints.AppendValues([]int8{0, 0, 0}, nil)
+	typeIDs := ints.NewArray()
+	defer typeIDs.Release()
+	union, err := array.NewSparseUnionFromArrays(typeIDs.(*array.Int8), []arrow.Array{strCol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer union.Release()
+
+	for name, col := range map[string]arrow.Array{"json": jsonCol, "sparse union": union} {
+		schema := arrow.NewSchema([]arrow.Field{{Name: "c", Type: col.DataType(), Nullable: true}}, nil)
+		rec := array.NewRecordBatch(schema, []arrow.Array{col}, int64(col.Len()))
+		if got := expandedSize(rec); got < 3*int64(len(doc)) {
+			t.Errorf("%s: charged %d bytes for 3 values of %d", name, got, len(doc))
+		}
+		slice := rec.NewSlice(1, 3)
+		if got := expandedSize(slice); got < 2*int64(len(doc)) {
+			t.Errorf("%s sliced: charged %d bytes for 2 values of %d", name, got, len(doc))
+		}
+		slice.Release()
+		rec.Release()
+	}
+
+	idx := array.NewInt32Builder(mem)
+	defer idx.Release()
+	idx.AppendValues([]int32{0, 5, -1}, nil)
+	indices := idx.NewArray()
+	defer indices.Release()
+	dictType := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}
+	bad := array.NewDictionaryArray(dictType, indices, array.NewSlice(strCol, 0, 1))
+	defer bad.Release()
+	schema := arrow.NewSchema([]arrow.Field{{Name: "c", Type: dictType, Nullable: true}}, nil)
+	rec := array.NewRecordBatch(schema, []arrow.Array{bad}, 3)
+	defer rec.Release()
+	_ = expandedSize(rec) // must not panic
+}
