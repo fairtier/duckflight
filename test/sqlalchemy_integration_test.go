@@ -189,7 +189,7 @@ pytest -v --tb=short --color=no` + pytestFilter + `
 `
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image: "python:3.12-slim",
+		Image: pythonImage,
 		// Run in the host's network namespace so localhost reaches the
 		// in-process DuckFlight server directly. Linux-only — CI is Linux.
 		HostConfigModifier: func(hc *container.HostConfig) {
