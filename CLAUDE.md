@@ -14,10 +14,13 @@ scalable.
 go build -tags=duckdb_arrow -o duckflight ./cmd/server
 
 # Unit + protocol tests
-go test -tags=duckdb_arrow -race -count=1 ./internal/... ./test/...
+go test -tags=duckdb_arrow -race -count=1 ./internal/...
 
-# Iceberg integration tests (requires Docker)
-go test -tags="duckdb_arrow iceberg_integration" -race -count=1 ./test/...
+# Integration tests: Iceberg lake in testcontainers (requires Docker)
+go test -tags=duckdb_arrow -race -count=1 -timeout=10m ./test/...
+
+# SQLAlchemy + ADBC and JDBC clients against the server (requires Docker)
+go test -tags="duckdb_arrow sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...
 
 # Lint
 golangci-lint run --build-tags=duckdb_arrow
@@ -489,10 +492,18 @@ All via environment variables. See README.md for the full table. Key ones:
   binary.
 - **jdbc_integration_test.go** — part of the same suite and build tag: runs
   `test/java/JdbcParameters.java` with the real Arrow JDBC driver in a Java
-  container, away from UTC. The driver's version and checksum are in the Go file.
+  container, away from UTC. The driver's version and checksum are pinned in
+  `jdbc_driver_test.go`. The test downloads the jar on the host into
+  `$DUCKFLIGHT_TEST_CACHE` (default: `duckflight-test` in the user cache
+  directory), checks it, and copies it into the container. CI caches that
+  directory keyed on `jdbc_driver_test.go`, so it reaches Maven Central only
+  when the pin changes; a download retries on 429 and server errors.
 
 - **lake_stack_test.go** — `startLakeStack`: Lakekeeper + PostgreSQL + Silo
   (MinIO) in containers, shared by the Iceberg suite and the SQLAlchemy suite.
+  Silo counts as started only once `mcli alias set` accepts the root
+  credentials: its liveness endpoint answers before the server has
+  initialized, and a client in between gets "Server not initialized yet".
   The SQLAlchemy suite runs a second, lake-attached DuckFlight for
   `test/python/test_ingest.py` (ADBC `adbc_ingest`), reached through
   `DUCKFLIGHT_LAKE_PORT`.
