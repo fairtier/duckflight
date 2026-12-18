@@ -17,7 +17,7 @@ jobs:
           go-version-file: go.mod
 
       - name: go vet
-        run: go vet -tags=duckdb_arrow ./...
+        run: go vet -tags="duckdb_arrow duckdb_use_static_lib" ./...
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
@@ -40,8 +40,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The link the image ships (internal/duckdblink): DuckDB without the
+      # tpch and tpcds extensions. Every later go command in the job uses it.
+      - name: Link DuckDB as the image does
+        # An assignment, not `echo "...$(link.sh)"`: echo would hide its failure.
+        run: |
+          flags="$(internal/duckdblink/link.sh "$RUNNER_TEMP/duckdb-link")"
+          echo "CGO_LDFLAGS=$flags" >> "$GITHUB_ENV"
+
       - name: Run tests
-        run: go test -tags=duckdb_arrow -race -count=1 ./internal/...
+        run: go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 ./internal/...
 
   integration:
     name: Integration
@@ -53,8 +61,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The link the image ships (internal/duckdblink): DuckDB without the
+      # tpch and tpcds extensions. Every later go command in the job uses it.
+      - name: Link DuckDB as the image does
+        # An assignment, not `echo "...$(link.sh)"`: echo would hide its failure.
+        run: |
+          flags="$(internal/duckdblink/link.sh "$RUNNER_TEMP/duckdb-link")"
+          echo "CGO_LDFLAGS=$flags" >> "$GITHUB_ENV"
+
       - name: Run Iceberg integration tests
-        run: go test -tags="duckdb_arrow" -race -count=1 -timeout=10m ./test/...
+        run: go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 -timeout=10m ./test/...
 
   sqlalchemy-integration:
     name: SQLAlchemy + ADBC integration
@@ -65,6 +81,14 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+
+      # The link the image ships (internal/duckdblink): DuckDB without the
+      # tpch and tpcds extensions. Every later go command in the job uses it.
+      - name: Link DuckDB as the image does
+        # An assignment, not `echo "...$(link.sh)"`: echo would hide its failure.
+        run: |
+          flags="$(internal/duckdblink/link.sh "$RUNNER_TEMP/duckdb-link")"
+          echo "CGO_LDFLAGS=$flags" >> "$GITHUB_ENV"
 
       # The JDBC test keeps its driver jar here; with the cache it reaches
       # Maven Central only when the pin in test/jdbc_driver_test.go changes.
@@ -84,7 +108,7 @@ jobs:
         # driver in a Java container.
         env:
           DUCKFLIGHT_TEST_CACHE: ${{ runner.temp }}/duckflight-test
-        run: go test -tags="duckdb_arrow sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...
+        run: go test -tags="duckdb_arrow duckdb_use_static_lib sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always() && steps.test-cache.outputs.cache-hit != 'true'

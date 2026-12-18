@@ -5,8 +5,11 @@ run:
   # behind the second one, and a tag the linter does not set is a file the
   # linter never sees. That file was the only one carrying gofumpt drift when
   # the formatter was first enabled.
+  # duckdb_use_static_lib: the link the image ships (internal/duckdblink),
+  # which also gates a test.
   build-tags:
     - duckdb_arrow
+    - duckdb_use_static_lib
     - sqlalchemy_integration
 
 linters:

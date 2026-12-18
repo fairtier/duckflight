@@ -10,24 +10,42 @@ scalable.
 ## Build & Test
 
 ```bash
+# Link DuckDB as the image does: official archives without tpch/tpcds (Linux)
+export CGO_LDFLAGS="$(internal/duckdblink/link.sh "$HOME/.cache/duckflight-link")"
+
 # Build (CGO required, gcc must be available)
-go build -tags=duckdb_arrow -o duckflight ./cmd/server
+go build -tags="duckdb_arrow duckdb_use_static_lib" -o duckflight ./cmd/server
 
 # Unit + protocol tests
-go test -tags=duckdb_arrow -race -count=1 ./internal/...
+go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 ./internal/...
 
 # Integration tests: Iceberg lake in testcontainers (requires Docker)
-go test -tags=duckdb_arrow -race -count=1 -timeout=10m ./test/...
+go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 -timeout=10m ./test/...
 
 # SQLAlchemy + ADBC and JDBC clients against the server (requires Docker)
-go test -tags="duckdb_arrow sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...
+go test -tags="duckdb_arrow duckdb_use_static_lib sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...
 
-# Lint
-golangci-lint run --build-tags=duckdb_arrow
+# Lint (.golangci.yml sets the build tags)
+golangci-lint run
 ```
 
 The `duckdb_arrow` build tag is **always required** — it enables the Arrow C
 Data Interface in go-duckdb.
+
+`duckdb_use_static_lib` plus `CGO_LDFLAGS` from `internal/duckdblink/link.sh`
+is what the image and CI's Test, Integration and SQLAlchemy jobs use: DuckDB's
+official prebuilt archives (from the `go.duckdb.org/libduckdb/<platform>`
+module go.sum pins) without `libtpch_extension.a` and `libtpcds_extension.a`,
+plus `internal/duckdblink/loader/static_extension_loader.c`, upstream's loader
+minus those two. The TPC generators are under the TPC EULA, not an open source
+license, and nothing here uses them. Without the tag the default prebuilt link
+still works (and is the only option off Linux), but it is not what ships. On a
+DuckDB bump, `internal/duckdblink`'s test fails if upstream's loader changed:
+update the committed loader, and check the license of any new extension. The
+Dockerfile also fails the build if `nm` finds a tpch/tpcds/dbgen symbol. The
+tag no longer means "iceberg is compiled in": that design (a DuckDB source
+build) was replaced by downloading the official extensions, and the engine
+always runs `INSTALL`/`LOAD`.
 
 ## Architecture
 
@@ -35,6 +53,7 @@ Data Interface in go-duckdb.
 cmd/server/main.go           Entry point, env config, graceful shutdown
 internal/
   config/config.go           Config struct + DefaultConfig()
+  duckdblink/                link.sh + loader/: CGO_LDFLAGS linking DuckDB without tpch/tpcds (the shipped link)
   engine/
     engine.go                DuckDB connector lifecycle, boot SQL, Iceberg ATTACH
     pool.go                  Bounded channel-based ArrowConn pool
@@ -532,9 +551,11 @@ handle and binds to the session conn when one exists.
 ## Deployment
 
 - **Dockerfile**: multi-stage (golang:1.27-trixie builder, debian:trixie-slim
-  runtime)
+  runtime). The server is built with `duckdb_use_static_lib` and
+  `internal/duckdblink/link.sh`, and the build fails if `nm` finds TPC symbols
 - **Third-party notices**: the Docker build collects the Go modules' license
-  texts itself. DuckDB's and the extensions' are committed in
+  texts itself, for the tags the image builds with (`imageBuildTags`). DuckDB's
+  and the extensions' are committed in
   `internal/notices/native.txt`. A DuckDB bump fails
   `TestNativeNoticesMatchDuckDB` until the pins in `internal/notices/native.go`
   are updated and the file is regenerated with

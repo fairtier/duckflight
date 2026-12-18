@@ -10,14 +10,23 @@
 # Dependabot never changes a codename, so that move is by hand, in all stages.
 FROM golang:1.27-trixie AS build
 RUN apt-get update && \
-    apt-get install -y gcc g++ && \
+    apt-get install -y gcc g++ binutils && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=1 \
-  go build -tags=duckdb_arrow -o /duckflight ./cmd/server
+# DuckDB's official archives without the tpch and tpcds extensions, whose data
+# generators are under the TPC's EULA rather than an open source license (see
+# internal/duckdblink). The second step fails the build if anything of them
+# made it into the binary; -rdynamic exports every symbol, so nm sees them.
+RUN set -eu; \
+    flags="$(internal/duckdblink/link.sh /tmp/duckdb-link)"; \
+    CGO_ENABLED=1 CGO_LDFLAGS="${flags}" \
+      go build -tags="duckdb_arrow duckdb_use_static_lib" -o /duckflight ./cmd/server
+RUN if nm /duckflight | grep -i -e tpch -e tpcds -e dbgen; then \
+      echo "the TPC generators are linked into /duckflight" >&2; exit 1; \
+    fi
 
 # Download pre-built extensions from the DuckDB extension repositories.
 # The lists are build args so a downstream image can bake a different set
