@@ -39,7 +39,7 @@ func TestDescribeExtensions(t *testing.T) {
 
 	var out bytes.Buffer
 	require.NoError(t, describeExtensions(&out, dir))
-	require.Contains(t, out.String(), `avro, built from commit "f9d5902": license texts below`)
+	require.Contains(t, out.String(), `avro, built from commit "4176191": license texts below`)
 	require.Contains(t, out.String(), `httpfs, built from commit "0000000": NOT VERIFIED`)
 	require.Contains(t, out.String(), `gsheets, built from commit "1234567": NOT COVERED`)
 }

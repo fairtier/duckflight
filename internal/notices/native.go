@@ -12,17 +12,20 @@ import (
 
 // pinnedDuckDB is the DuckDB release the pins below belong to. After a DuckDB
 // bump, take the extension commits from that release's
-// .github/config/extensions/*.cmake and the library versions from each
-// extension's vcpkg.json: its overrides and vcpkg_ports first, then
-// versions/baseline.json in microsoft/vcpkg at the builtin-baseline commit.
-const pinnedDuckDB = "v1.5.6"
+// .github/config/extensions/*.cmake, then check what each extension links: its
+// CMakeLists.txt, and the strings in the published binary. A library listed in
+// an extension's vcpkg.json is not necessarily linked into it. Versions come
+// from the binary where it names them (OpenSSL, zlib, liblzma, bzip2, zstd),
+// otherwise from versions/baseline.json in microsoft/vcpkg at the commit
+// DuckDB's release workflow builds with (vcpkg-commit in Main.yml).
+const pinnedDuckDB = "v2.0.1"
 
 // extensionCommits names the source of the extensions the Dockerfile bakes in by
 // default. The image step compares them with the commit stamped in each binary.
 var extensionCommits = map[string]string{
-	"avro":    "f9d590297485f0318f480372c70bdd852826e258",
-	"httpfs":  "4bc690dba4496c765777a0269d48fdbaff7cdc11",
-	"iceberg": "890b78a9cfae380396b435b033c27cdbdad04e42",
+	"avro":    "4176191c961fe5c0763976b8b869e30ba0e93054",
+	"httpfs":  "f71cfdb4bff85b9e15b1f3b842d9aa395aff0167",
+	"iceberg": "f979b5b28a044c49c38a26636ac01bc1f7047fa5",
 }
 
 type component struct {
@@ -36,23 +39,30 @@ const headerOnly = "header:"
 
 func nativeComponents() []component {
 	const (
-		server  = "DuckDB"
-		avro    = "avro extension"
-		iceberg = "iceberg extension"
-		curlTLS = "httpfs and iceberg extensions"
+		server = "DuckDB"
+		avro   = "avro extension"
+		httpfs = "httpfs extension"
 	)
 	list := []component{
 		{"DuckDB " + pinnedDuckDB, "server binary and all extensions", "duckdb/duckdb", pinnedDuckDB, []string{"LICENSE"}},
-		{"ICU", server, "duckdb/duckdb", pinnedDuckDB, []string{"extension/icu/third_party/icu/LICENSE"}},
 		{"ALP", server, "duckdb/duckdb", pinnedDuckDB, []string{"src/include/duckdb/storage/compression/alp/algorithm/LICENSE"}},
 		{"ALP-RD", server, "duckdb/duckdb", pinnedDuckDB, []string{"src/include/duckdb/storage/compression/alprd/algorithm/LICENSE"}},
+		// DuckDB's icu extension no longer links ICU; it carries collation and
+		// time zone tables generated from CLDR 48, UCD 17.0.0 and the Unicode
+		// redistribution of the IANA time zone data. One license covers all three.
+		// duckdb-go-bindings links the tpch and tpcds extensions into the
+		// library, so their generators are in the server binary.
+		{"TPC-H dbgen (DuckDB's tpch extension)", server, "duckdb/duckdb", pinnedDuckDB, []string{"extension/tpch/dbgen/LICENSE"}},
+		{"TPC-DS dsdgen (DuckDB's tpcds extension)", server, "duckdb/duckdb", pinnedDuckDB, []string{headerOnly + "extension/tpcds/dsdgen/dsdgen-c/scaling.cpp"}},
+		{"Unicode data: CLDR 48, UCD 17.0.0 and time zone data (in DuckDB's icu extension)", server, "unicode-org/cldr", "release-48", []string{"LICENSE"}},
 	}
-	// Everything DuckDB vendors with a license file. A few of these may have
-	// been optimized out of a given binary; including the text does no harm.
+	// Everything DuckDB vendors with a license file, except catch and imdb, which
+	// only the test suite uses. A few of these may have been optimized out of a
+	// given binary; including the text does no harm.
 	for _, name := range []string{
 		"brotli", "concurrentqueue", "fast_float", "fastpforlib", "fmt", "fsst", "httplib",
-		"hyperloglog", "jaro_winkler", "jemalloc", "libpg_query", "lz4", "mbedtls", "miniz",
-		"parquet", "pcg", "pdqsort", "re2", "ska_sort", "skiplist", "snappy", "snowball",
+		"hyperloglog", "jaro_winkler", "jemalloc", "lz4", "mbedtls", "miniz",
+		"parquet", "pcg", "pdqsort", "re2", "ska_sort", "skiplist", "snappy",
 		"tdigest", "thrift", "utf8proc", "vergesort", "yyjson", "zstd",
 	} {
 		files := []string{"third_party/" + name + "/LICENSE"}
@@ -65,41 +75,24 @@ func nativeComponents() []component {
 		list = append(list, component{name + " (vendored by DuckDB)", server, "duckdb/duckdb", pinnedDuckDB, files})
 	}
 	list = append(list, []component{
-		// libpg_query is PostgreSQL's parser, but its license file leaves out
-		// PostgreSQL's own copyright.
-		{"PostgreSQL parser (in libpg_query)", server, "postgres/postgres", "REL_10_0", []string{"COPYRIGHT"}},
 		{"duckdb-avro", avro, "duckdb/duckdb-avro", extensionCommits["avro"], []string{"LICENSE"}},
-		{"duckdb-httpfs", "httpfs extension", "duckdb/duckdb-httpfs", extensionCommits["httpfs"], []string{"LICENSE"}},
-		{"duckdb-iceberg", iceberg, "duckdb/duckdb-iceberg", extensionCommits["iceberg"], []string{"LICENSE"}},
-		{"Apache Avro C (DuckDB fork)", avro, "duckdb/duckdb-avro-c", "8af400279c445a81b8552a7670d8c1ebd92ba34a", []string{"lang/c/LICENSE", "lang/c/NOTICE"}},
-		{"Jansson 2.14", avro, "akheron/jansson", "v2.14", []string{"LICENSE"}},
-		{"liblzma 5.8.1", avro, "tukaani-project/xz", "v5.8.1", []string{"COPYING", "COPYING.0BSD"}},
+		{"duckdb-httpfs", httpfs, "duckdb/duckdb-httpfs", extensionCommits["httpfs"], []string{"LICENSE"}},
+		{"duckdb-iceberg", "iceberg extension", "duckdb/duckdb-iceberg", extensionCommits["iceberg"], []string{"LICENSE"}},
+		// The submodule commit of third_party/avro-c in duckdb-avro.
+		{"Apache Avro C (DuckDB fork)", avro, "duckdb/duckdb-avro-c", "aad036b7ad5d1eb183e68162132cf85e3bfba138", []string{"lang/c/LICENSE", "lang/c/NOTICE"}},
+		// 2.15 is the first release with src/dtoa.c, whose symbols the binary has.
+		{"Jansson 2.15.0", avro, "akheron/jansson", "v2.15.0", []string{"LICENSE"}},
+		{"liblzma 5.8.3", avro, "tukaani-project/xz", "v5.8.3", []string{"COPYING", "COPYING.0BSD"}},
 		{"Snappy 1.2.2", avro, "google/snappy", "1.2.2", []string{"COPYING"}},
-		{"zlib 1.3.1", "avro, httpfs and iceberg extensions", "madler/zlib", "v1.3.1", []string{"LICENSE"}},
-		{"curl 8.17.0", curlTLS, "curl/curl", "curl-8_17_0", []string{"COPYING"}},
-		{"OpenSSL 3.6.0", curlTLS, "openssl/openssl", "openssl-3.6.0", []string{"LICENSE.txt"}},
-		{"CRoaring 4.5.0", iceberg, "RoaringBitmap/CRoaring", "v4.5.0", []string{"LICENSE"}},
-		{"AWS SDK for C++ 1.11.702", iceberg, "aws/aws-sdk-cpp", "1.11.702", []string{"LICENSE.txt", "NOTICE.txt"}},
-		{"cJSON (vendored by the AWS SDK for C++)", iceberg, "aws/aws-sdk-cpp", "1.11.702", []string{headerOnly + "src/aws-cpp-sdk-core/source/external/cjson/cJSON.cpp"}},
-		{"TinyXML-2 (vendored by the AWS SDK for C++)", iceberg, "aws/aws-sdk-cpp", "1.11.702", []string{headerOnly + "src/aws-cpp-sdk-core/source/external/tinyxml2/tinyxml2.cpp"}},
-		{"aws-crt-cpp 0.36.0", iceberg, "awslabs/aws-crt-cpp", "v0.36.0", []string{"LICENSE", "NOTICE"}},
-		{"aws-c-common 0.12.6", iceberg, "awslabs/aws-c-common", "v0.12.6", []string{"LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"}},
-		{"aws-checksums 0.2.7", iceberg, "awslabs/aws-checksums", "v0.2.7", []string{"LICENSE"}},
-		{"s2n-tls 1.6.2", iceberg, "aws/s2n-tls", "v1.6.2", []string{"LICENSE", "NOTICE"}},
+		// A GitHub clone of the upstream repository, which is on GitLab.
+		{"bzip2 1.0.8", avro, "libarchive/bzip2", "bzip2-1.0.8", []string{"LICENSE"}},
+		{"Zstandard 1.5.7", avro, "facebook/zstd", "v1.5.7", []string{"LICENSE"}},
+		{"zlib 1.3.1", avro, "madler/zlib", "v1.3.1", []string{"LICENSE"}},
+		{"zlib 1.3.2", httpfs, "madler/zlib", "v1.3.2", []string{"LICENSE"}},
+		{"curl 8.21.0", httpfs, "curl/curl", "curl-8_21_0", []string{"COPYING"}},
+		{"OpenSSL 3.6.3", httpfs, "openssl/openssl", "openssl-3.6.3", []string{"LICENSE.txt"}},
+		{"CRoaring 4.7.1", "iceberg extension", "RoaringBitmap/CRoaring", "v4.7.1", []string{"LICENSE"}},
 	}...)
-	for _, lib := range [][2]string{
-		{"aws-c-auth", "0.9.4"},
-		{"aws-c-cal", "0.9.13"},
-		{"aws-c-compression", "0.3.1"},
-		{"aws-c-event-stream", "0.5.9"},
-		{"aws-c-http", "0.10.2"},
-		{"aws-c-io", "0.24.0"},
-		{"aws-c-mqtt", "0.13.3"},
-		{"aws-c-s3", "0.11.3"},
-		{"aws-c-sdkutils", "0.2.4"},
-	} {
-		list = append(list, component{lib[0] + " " + lib[1], iceberg, "awslabs/" + lib[0], "v" + lib[1], []string{"LICENSE", "NOTICE"}})
-	}
 	return list
 }
 
@@ -117,17 +110,19 @@ downloaded from the pinned sources (generated by internal/notices, do not edit).
 
 What could not be verified from the binaries:
 
-- The version numbers of CRoaring, Jansson, Snappy, s2n-tls and the aws-c-*
-  libraries, and of curl in httpfs. They come from the extensions' build
-  manifests; httpfs pins no curl version, so it is assumed to match iceberg's.
+- The versions of Snappy and CRoaring, and of curl in httpfs. They come from
+  the vcpkg baseline DuckDB's release build uses.
 - Code copied into DuckDB, an extension or one of these libraries that is
   credited only in a source comment, without a license file of its own.
 
-Mbed TLS is offered under Apache-2.0 or GPL-2.0-or-later; it is used here under
-Apache-2.0.
+Mbed TLS is offered under Apache-2.0 or GPL-2.0-or-later and Zstandard under
+BSD-3-Clause or GPL-2.0-only; both are used here under the first. The IANA time
+zone data behind the Unicode time zone tables is in the public domain.
 
-DuckDB's TPC-H and TPC-DS generators are not in the server binary, so their
-terms are not listed here.
+The TPC-H and TPC-DS data generators are in the server binary because the
+DuckDB library it links includes the tpch and tpcds extensions. Their terms
+come from the Transaction Processing Performance Council, not an open source
+license; both texts are below.
 
 `
 

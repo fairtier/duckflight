@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -105,21 +106,27 @@ func checkNative(version string) error {
 	return nil
 }
 
-// duckDBVersion reads the DuckDB version the same way the Dockerfile does.
+// duckDBVersion reads the DuckDB version the same way the Dockerfile does: from
+// the manifest in duckdb-go-bindings, the module that ships the libraries.
 func duckDBVersion(ctx context.Context) (string, error) {
-	dir, err := goCmd(ctx, "list", "-m", "-f", "{{.Dir}}", "github.com/duckdb/duckdb-go/v2")
+	dir, err := goCmd(ctx, "list", "-m", "-f", "{{.Dir}}", "github.com/duckdb/duckdb-go-bindings")
 	if err != nil {
 		return "", err
 	}
-	makefile, err := os.ReadFile(filepath.Join(strings.TrimSpace(dir), "Makefile"))
+	data, err := os.ReadFile(filepath.Join(strings.TrimSpace(dir), "duckdb-release.json"))
 	if err != nil {
 		return "", err
 	}
-	m := regexp.MustCompile(`(?m)^DUCKDB_VERSION=(\S+)`).FindSubmatch(makefile)
-	if m == nil {
-		return "", fmt.Errorf("no DUCKDB_VERSION in the duckdb-go Makefile")
+	var release struct {
+		DuckDBVersion string `json:"duckdb_version"`
 	}
-	return string(m[1]), nil
+	if err := json.Unmarshal(data, &release); err != nil {
+		return "", fmt.Errorf("duckdb-release.json: %w", err)
+	}
+	if !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(release.DuckDBVersion) {
+		return "", fmt.Errorf("no plausible duckdb_version in duckdb-release.json: %q", release.DuckDBVersion)
+	}
+	return release.DuckDBVersion, nil
 }
 
 // describeExtensions lists the extension files in the image and says which of
