@@ -53,7 +53,7 @@ func startLakeStack(t *testing.T) *lakeStack {
 	// 2. PostgreSQL (via module)
 	l.postgresC, err = postgres.Run(
 		ctx,
-		"postgres:17",
+		postgresImage,
 		postgres.WithDatabase(pgDB),
 		postgres.WithUsername(pgUser),
 		postgres.WithPassword(pgPassword),
@@ -111,7 +111,7 @@ func startLakeStack(t *testing.T) *lakeStack {
 	// 4. Lakekeeper migrate (one-shot)
 	pgConnStr := fmt.Sprintf("postgresql://%s:%s@postgres:5432/%s", pgUser, pgPassword, pgDB)
 	l.migrateC, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:    "quay.io/lakekeeper/catalog:latest-main",
+		Image:    lakekeeperImage,
 		Networks: []string{nw.Name},
 		Env: map[string]string{
 			"LAKEKEEPER__PG_DATABASE_URL_READ":  pgConnStr,
@@ -125,7 +125,7 @@ func startLakeStack(t *testing.T) *lakeStack {
 
 	// 5. Lakekeeper serve
 	l.lakekeeperC, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        "quay.io/lakekeeper/catalog:latest-main",
+		Image:        lakekeeperImage,
 		ExposedPorts: []string{"8181/tcp"},
 		Networks:     []string{nw.Name},
 		NetworkAliases: map[string][]string{

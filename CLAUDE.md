@@ -502,6 +502,11 @@ All via environment variables. See README.md for the full table. Key ones:
   a two-minute limit per attempt and retries on timeouts, 429 and server
   errors.
 
+- **images_test.go** — every container image the tests run (Lakekeeper at the
+  version workspace-gitops runs, PostgreSQL, Silo, Python, Temurin), pinned
+  by digest with the tag kept for readers. Move a pin by resolving the new tag
+  with `docker buildx imagetools inspect`.
+
 - **lake_stack_test.go** — `startLakeStack`: Lakekeeper + PostgreSQL + Silo
   (MinIO) in containers, shared by the Iceberg suite and the SQLAlchemy suite.
   Silo counts as started only once `mcli alias set` accepts the root

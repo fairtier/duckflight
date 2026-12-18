@@ -32,7 +32,6 @@ const (
 	pgDB          = "lakekeeper"
 	warehouseName = "demo"
 	poolSize      = 4
-	siloImage     = "docker.io/pgsty/silo:RELEASE.2026-09-03T13-18-01Z"
 )
 
 // ---------------------------------------------------------------------------

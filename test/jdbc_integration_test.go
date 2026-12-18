@@ -142,7 +142,7 @@ java --add-opens=java.base/java.nio=ALL-UNNAMED -cp driver.jar JdbcParameters.ja
 `
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image: "eclipse-temurin:21-jdk",
+		Image: temurinImage,
 		HostConfigModifier: func(hc *container.HostConfig) {
 			hc.NetworkMode = "host"
 		},
