@@ -2,9 +2,11 @@
 
 package duckflight_test
 
-// Every container image the tests run, pinned by digest so that a test cannot
-// start failing because a tag moved. The tag stays in the reference for
-// readers; Docker pulls by the digest. To move one, resolve the new tag with
+// Every container image the tests start themselves, pinned by digest so that a
+// test cannot start failing because a tag moved (testcontainers' own reaper,
+// Ryuk, is fixed by the go.mod version). The tag stays in the reference for
+// readers; Docker pulls by the digest. Dependabot does not see these, so they
+// move only by hand: resolve the new tag with
 // `docker buildx imagetools inspect <image>:<tag>` and take the index digest.
 const (
 	// Lakekeeper at the version workspace-gitops runs

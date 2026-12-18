@@ -38,7 +38,7 @@ services:
         mcli mb myminio/warehouse --ignore-existing
 
   lakekeeper-migrate:
-    image: quay.io/lakekeeper/catalog:latest-main
+    image: quay.io/lakekeeper/catalog:v0.12.4 # the version workspace-gitops deploys, as in test/images_test.go
     command: migrate
     depends_on:
       postgres:
@@ -48,7 +48,7 @@ services:
       LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@postgres:5432/lakekeeper
 
   lakekeeper:
-    image: quay.io/lakekeeper/catalog:latest-main
+    image: quay.io/lakekeeper/catalog:v0.12.4 # the version workspace-gitops deploys, as in test/images_test.go
     command: serve
     depends_on:
       lakekeeper-migrate:
