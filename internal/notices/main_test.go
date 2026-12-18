@@ -15,7 +15,7 @@ func TestNativeNoticesMatchDuckDB(t *testing.T) {
 	version, err := duckDBVersion(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, checkNative(version))
-	require.Equal(t, version, pinnedDuckDB)
+	require.Equal(t, pinnedDuckDB, version)
 }
 
 func TestNativeNoticesCoverEveryComponent(t *testing.T) {
@@ -34,12 +34,16 @@ func TestDescribeExtensions(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, append([]byte("binary"), footer...), 0o644))
 	}
 	write("avro", extensionCommits["avro"][:7])
-	write("httpfs", "0000000")
 	write("gsheets", "1234567")
 
 	var out bytes.Buffer
 	require.NoError(t, describeExtensions(&out, dir))
 	require.Contains(t, out.String(), `avro, built from commit "4176191": license texts below`)
-	require.Contains(t, out.String(), `httpfs, built from commit "0000000": NOT VERIFIED`)
 	require.Contains(t, out.String(), `gsheets, built from commit "1234567": NOT COVERED`)
+
+	write("httpfs", "0000000")
+	err := describeExtensions(&bytes.Buffer{}, dir)
+	require.ErrorContains(t, err, `extension httpfs was built from commit "0000000"`)
+
+	require.ErrorContains(t, describeExtensions(&bytes.Buffer{}, t.TempDir()), "no *.duckdb_extension file")
 }

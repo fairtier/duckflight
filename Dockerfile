@@ -75,7 +75,7 @@ COPY --from=ext-download /extensions/ /extensions/
 # extensions' texts are committed in internal/notices.
 FROM build AS notices
 COPY --from=ext-download /extensions/ /extensions/
-RUN go run ./internal/notices image /extensions > /THIRD_PARTY_NOTICES
+RUN CGO_ENABLED=1 go run ./internal/notices image /extensions > /THIRD_PARTY_NOTICES
 
 # Same Debian release as the build stage — see the note at the top.
 FROM debian:trixie-slim

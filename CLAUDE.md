@@ -502,7 +502,7 @@ handle and binds to the session conn when one exists.
 
 ## Deployment
 
-- **Dockerfile**: multi-stage (golang:1.26 builder, debian:bookworm-slim
+- **Dockerfile**: multi-stage (golang:1.27-trixie builder, debian:trixie-slim
   runtime)
 - **Third-party notices**: the Docker build collects the Go modules' license
   texts itself. DuckDB's and the extensions' are committed in

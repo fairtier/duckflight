@@ -130,8 +130,11 @@ func duckDBVersion(ctx context.Context) (string, error) {
 }
 
 // describeExtensions lists the extension files in the image and says which of
-// them native.txt does not cover, such as a set changed through build args or a
-// binary upstream rebuilt from a newer commit.
+// them native.txt does not cover. An extension added through the Dockerfile's
+// build args is marked and reported on stderr, since a downstream image may
+// choose to carry its texts elsewhere. A default extension that upstream
+// rebuilt from another commit fails: the published image would ship texts for
+// the wrong source, and the pins in native.go need updating.
 func describeExtensions(w *bytes.Buffer, dir string) error {
 	if dir == "" {
 		return nil
@@ -139,6 +142,9 @@ func describeExtensions(w *bytes.Buffer, dir string) error {
 	files, err := filepath.Glob(filepath.Join(dir, "*", "*", "*.duckdb_extension"))
 	if err != nil {
 		return err
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no *.duckdb_extension file under %s/<version>/<platform>/", dir)
 	}
 	w.WriteString("DuckDB extensions in this image:\n\n")
 	for _, f := range files {
@@ -151,8 +157,9 @@ func describeExtensions(w *bytes.Buffer, dir string) error {
 		status := "license texts below"
 		if pinned := extensionCommits[name]; pinned == "" {
 			status = "NOT COVERED: no license texts were collected for it"
+			fmt.Fprintf(os.Stderr, "notices: warning: extension %s is not covered by native.txt\n", name)
 		} else if commit == "" || !strings.HasPrefix(pinned, commit) {
-			status = fmt.Sprintf("NOT VERIFIED: the license texts below are for commit %.10s", pinned)
+			return fmt.Errorf("extension %s was built from commit %q but native.go pins %.10s: update the pins, then run `go run ./internal/notices native`", name, commit, pinned)
 		}
 		fmt.Fprintf(w, "  %s, built from commit %q: %s\n", name, commit, status)
 	}
