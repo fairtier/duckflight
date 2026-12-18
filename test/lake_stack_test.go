@@ -81,11 +81,13 @@ func startLakeStack(t *testing.T) *lakeStack {
 		// comes in between gets "Server not initialized yet". Wait instead
 		// for the exact thing the next step needs: the server answering S3
 		// requests with the root credentials.
-		testcontainers.WithWaitStrategy(wait.ForAll(
-			wait.ForHTTP("/minio/health/cluster").WithPort("9000"),
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+			wait.ForHTTP("/minio/health/cluster").WithPort("9000").
+				WithStartupTimeout(2*time.Minute),
 			wait.ForExec([]string{"mcli", "alias", "set", "local", "http://127.0.0.1:9000", minioUser, minioPassword}).
+				WithStartupTimeout(2*time.Minute).
 				WithPollInterval(250*time.Millisecond),
-		).WithStartupTimeoutDefault(2*time.Minute).WithDeadline(2*time.Minute)),
+		),
 	)
 	req.NoError(err)
 
