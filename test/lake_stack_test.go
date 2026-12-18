@@ -76,15 +76,24 @@ func startLakeStack(t *testing.T) *lakeStack {
 		minio.WithUsername(minioUser),
 		minio.WithPassword(minioPassword),
 		network.WithNetwork([]string{"minio"}, nw),
+		// The module waits for /minio/health/live, which answers before the
+		// server has initialized its object layer and IAM; a client that
+		// comes in between gets "Server not initialized yet". Wait instead
+		// for the exact thing the next step needs: the server answering S3
+		// requests with the root credentials.
+		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+			wait.ForHTTP("/minio/health/cluster").WithPort("9000").
+				WithStartupTimeout(2*time.Minute),
+			wait.ForExec([]string{"mcli", "alias", "set", "local", "http://127.0.0.1:9000", minioUser, minioPassword}).
+				WithStartupTimeout(2*time.Minute).
+				WithPollInterval(250*time.Millisecond),
+		),
 	)
 	req.NoError(err)
 
 	// Create the bucket with the client Silo bundles, rather than a separate
-	// client image.
-	code, out, err := l.minioC.Exec(ctx, []string{"sh", "-c", fmt.Sprintf(
-		"mcli alias set local http://127.0.0.1:9000 %s %s && mcli mb --ignore-existing local/%s",
-		minioUser, minioPassword, minioBucket,
-	)})
+	// client image. The alias was set by the wait strategy above.
+	code, out, err := l.minioC.Exec(ctx, []string{"mcli", "mb", "--ignore-existing", "local/" + minioBucket})
 	req.NoError(err)
 	if code != 0 {
 		msg, _ := io.ReadAll(out)

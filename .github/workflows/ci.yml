@@ -66,10 +66,28 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The JDBC test keeps its driver jar here; with the cache it reaches
+      # Maven Central only when the pin in test/jdbc_driver_test.go changes.
+      # Restore and save are separate steps so that a failed run still saves
+      # a jar it downloaded (the directory only ever holds a checked jar).
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: test-cache
+        with:
+          path: ${{ runner.temp }}/duckflight-test
+          key: duckflight-test-${{ hashFiles('test/jdbc_driver_test.go') }}
+
       - name: Run SQLAlchemy / gizmosql dialect integration test
         # Boots DuckFlight in-process and runs a pytest container against it.
         # Exercises both raw adbc_driver_flightsql and the gizmosql SQLAlchemy
         # dialect — catches the kind of client-side bugs (rollback handling,
         # SqlInfo corruption) that Go-only tests miss. Also runs the Arrow JDBC
         # driver in a Java container.
+        env:
+          DUCKFLIGHT_TEST_CACHE: ${{ runner.temp }}/duckflight-test
         run: go test -tags="duckdb_arrow sqlalchemy_integration" -race -count=1 -timeout=20m ./test/...
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.test-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/duckflight-test
+          key: duckflight-test-${{ hashFiles('test/jdbc_driver_test.go') }}
