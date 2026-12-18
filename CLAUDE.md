@@ -355,6 +355,14 @@ an OTLP collector when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (logs also always go
 to stderr via the `otelslog` bridge). Every package reports under one
 instrumentation scope, `duckflight` ([internal/otelutil](internal/otelutil)).
 
+The stderr lines are one JSON object per record from the `stdoutlog` exporter.
+Since its stable v1.48.0 they use OpenTelemetry's non-OTLP representation:
+`"Body":"query failed"`, `"Attributes":[{"rows":3}]`, and `Resource` as an
+object. Before, values were typed wrappers (`"Body":{"Type":"STRING","Value":...}`,
+`{"Key":"rows","Value":{"Type":"INT64","Value":3}}`). Upstream keeps the right
+to change this format, so nothing should parse it; a consumer that needs fields
+takes the OTLP log export instead.
+
 ### Metrics
 
 Names below are the exported Prometheus names; the OTel instrument names are
@@ -373,7 +381,7 @@ infrastructure underneath it.
 | `flightsql_transactions_total`            | Counter   | `action` (begin/commit/rollback/reaped)       |
 | `flightsql_transactions_active`           | Gauge     | —                                             |
 | `flightsql_prepared_statements_active`    | Gauge     | —                                             |
-| `flightsql_ratelimit_rejected`            | Counter   | —                                             |
+| `flightsql_ratelimit_rejected_total`      | Counter   | —                                             |
 | `duckflight_pool_connections_idle`        | Gauge     | —                                             |
 | `duckflight_pool_connections_max`         | Gauge     | —                                             |
 | `duckflight_pool_acquire_duration_seconds`| Histogram | —                                             |
