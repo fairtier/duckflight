@@ -140,6 +140,11 @@ Boot SQL conditionally skips `INSTALL`/`LOAD` and disables `autoinstall_known_ex
 when statically linked. Local dev unchanged (pre-built bindings, dynamic extension loading).
 GitHub Actions release workflow uses BuildKit with GHA cache to avoid rebuilding DuckDB.
 
+Since replaced: the image links duckdb-go's prebuilt DuckDB and downloads the
+official iceberg, httpfs and avro extensions at build time. `duckdb_use_static_lib`
+now only selects the same prebuilt archives without tpch and tpcds
+(`internal/duckdblink`); the boot SQL always runs `INSTALL`/`LOAD`.
+
 ---
 
 ## ~~10. TLS~~ (Done)

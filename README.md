@@ -38,10 +38,16 @@ Flight SQL Client (ADBC/JDBC/Python/Go)
 ### Build
 
 ```bash
-go build -tags=duckdb_arrow -o duckflight ./cmd/server
+export CGO_LDFLAGS="$(internal/duckdblink/link.sh "$HOME/.cache/duckflight-link")"
+go build -tags="duckdb_arrow duckdb_use_static_lib" -o duckflight ./cmd/server
 ```
 
 The `duckdb_arrow` build tag is required to enable the Arrow interface in go-duckdb.
+`duckdb_use_static_lib` with the flags `link.sh` prints links DuckDB's official
+libraries without its `tpch` and `tpcds` extensions, whose data generators are
+licensed under the TPC's terms rather than an open source license. The image and
+CI build this way. `go build -tags=duckdb_arrow` alone also works (Linux and
+macOS), but links both extensions; `link.sh` supports Linux only.
 
 ### Docker build
 
@@ -590,14 +596,17 @@ in our test, which did not check whether reads already failed before the
 ## Testing
 
 ```bash
+# The link the image ships, as under Build
+export CGO_LDFLAGS="$(internal/duckdblink/link.sh "$HOME/.cache/duckflight-link")"
+
 # Unit and protocol conformance tests
-go test -tags=duckdb_arrow ./internal/...
+go test -tags="duckdb_arrow duckdb_use_static_lib" ./internal/...
 
 # Iceberg integration tests (requires Docker)
-go test -tags=duckdb_arrow ./test/...
+go test -tags="duckdb_arrow duckdb_use_static_lib" ./test/...
 
 # SQLAlchemy + ADBC and JDBC client tests (requires Docker)
-go test -tags="duckdb_arrow sqlalchemy_integration" ./test/...
+go test -tags="duckdb_arrow duckdb_use_static_lib sqlalchemy_integration" ./test/...
 ```
 
 ## Project structure
@@ -607,6 +616,7 @@ cmd/server/          Entry point, env config, graceful shutdown
 internal/
   auth/              gRPC bearer token middleware, read-only credentials
   config/            Config struct and defaults
+  duckdblink/        Links DuckDB without the tpch and tpcds extensions (link.sh, loader)
   engine/            DuckDB lifecycle, Arrow connection pool, bulk ingest, hardened read-only instance
   sqlguard/          Parser-based statement policy on an isolated DuckDB instance
   server/

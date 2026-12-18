@@ -16,8 +16,22 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=1 \
-  go build -tags=duckdb_arrow -o /duckflight ./cmd/server
+# DuckDB's official archives without the tpch and tpcds extensions, whose data
+# generators are under the TPC's EULA rather than an open source license (see
+# internal/duckdblink). The second step fails the build if anything of them
+# made it into the binary. It reads the symbol table, and first checks that the
+# table is there (a stripped binary would pass a grep for anything).
+RUN set -eu; \
+    flags="$(internal/duckdblink/link.sh /tmp/duckdb-link)"; \
+    CGO_ENABLED=1 CGO_LDFLAGS="${flags}" \
+      go build -tags="duckdb_arrow duckdb_use_static_lib" -o /duckflight ./cmd/server
+RUN set -eu; \
+    nm /duckflight > /tmp/duckflight.nm; \
+    grep -q duckdb_register_static_extensions /tmp/duckflight.nm; \
+    if grep -i -e tpch -e tpcds -e dbgen /tmp/duckflight.nm; then \
+      echo "the TPC generators are linked into /duckflight" >&2; exit 1; \
+    fi; \
+    rm /tmp/duckflight.nm
 
 # Download pre-built extensions from the DuckDB extension repositories.
 # The lists are build args so a downstream image can bake a different set

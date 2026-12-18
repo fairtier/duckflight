@@ -32,7 +32,8 @@ import (
 //
 // Run with:
 //
-//	go test -tags=duckdb_arrow -count=1 -run TestSIGSEGV_IngestThenGetTablesWithSchema ./internal/server/...
+//	export CGO_LDFLAGS="$(internal/duckdblink/link.sh "$HOME/.cache/duckflight-link")"
+//	go test -tags="duckdb_arrow duckdb_use_static_lib" -count=1 -run TestSIGSEGV_IngestThenGetTablesWithSchema ./internal/server/...
 func TestSIGSEGV_IngestThenGetTablesWithSchema(t *testing.T) {
 	srv, err := server.New(&config.Config{
 		MemoryLimit:  "512MB",

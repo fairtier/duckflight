@@ -119,7 +119,7 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 	}
 
 	boot = []bootStatement{
-		{"set autoinstall_known_extensions", fmt.Sprintf("SET autoinstall_known_extensions = %t", !staticExtensions)},
+		{"set autoinstall_known_extensions", "SET autoinstall_known_extensions = true"},
 		{"set autoload_known_extensions", "SET autoload_known_extensions = true"},
 		{"set memory_limit", "SET memory_limit = " + quoteLiteral(memoryLimit)},
 		{"set threads", fmt.Sprintf("SET threads = %d", cfg.MaxThreads)},
@@ -169,9 +169,7 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 		extensions = append(extensions, "httpfs", "avro")
 	}
 	for _, ext := range extensions {
-		if !staticExtensions {
-			boot = append(boot, bootStatement{"install " + ext, "INSTALL " + ext})
-		}
+		boot = append(boot, bootStatement{"install " + ext, "INSTALL " + ext})
 		boot = append(boot, bootStatement{"load " + ext, "LOAD " + ext})
 	}
 

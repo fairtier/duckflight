@@ -181,6 +181,11 @@ func extensionCommit(data []byte) string {
 // licenseFile matches the files whose text has to travel with a copy.
 var licenseFile = regexp.MustCompile(`(?i)^(licen[cs]e|copying|copyright|notice|patents)([-._].*)?$`)
 
+// imageBuildTags are the tags the Dockerfile builds the server with. They decide
+// which modules are linked: with duckdb_use_static_lib, DuckDB's archives are
+// passed to the linker by internal/duckdblink and not by a Go module.
+const imageBuildTags = "duckdb_arrow,duckdb_use_static_lib"
+
 // writeGo covers the Go standard library and every module with a package linked
 // into the server for the platform this runs on.
 func writeGo(ctx context.Context, w *bytes.Buffer) error {
@@ -197,7 +202,7 @@ func writeGo(ctx context.Context, w *bytes.Buffer) error {
 	}
 	section(w, "Go standard library and runtime "+runtime.Version(), "https://go.dev", texts...)
 
-	list, err := goCmd(ctx, "list", "-deps", "-tags=duckdb_arrow", "-f",
+	list, err := goCmd(ctx, "list", "-deps", "-tags="+imageBuildTags, "-f",
 		"{{with .Module}}{{if not .Main}}{{.Path}}\t{{.Version}}\t{{.Dir}}\t{{$.Dir}}{{end}}{{end}}", "./cmd/server")
 	if err != nil {
 		return err

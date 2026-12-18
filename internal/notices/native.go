@@ -50,10 +50,6 @@ func nativeComponents() []component {
 		// DuckDB's icu extension no longer links ICU; it carries collation and
 		// time zone tables generated from CLDR 48, UCD 17.0.0 and the Unicode
 		// redistribution of the IANA time zone data. One license covers all three.
-		// duckdb-go-bindings links the tpch and tpcds extensions into the
-		// library, so their generators are in the server binary.
-		{"TPC-H dbgen (DuckDB's tpch extension)", server, "duckdb/duckdb", pinnedDuckDB, []string{"extension/tpch/dbgen/LICENSE"}},
-		{"TPC-DS dsdgen (DuckDB's tpcds extension)", server, "duckdb/duckdb", pinnedDuckDB, []string{headerOnly + "extension/tpcds/dsdgen/dsdgen-c/scaling.cpp"}},
 		{"Unicode data: CLDR 48, UCD 17.0.0 and time zone data (in DuckDB's icu extension)", server, "unicode-org/cldr", "release-48", []string{"LICENSE"}},
 	}
 	// Everything DuckDB vendors with a license file, except catch and imdb, which
@@ -118,11 +114,6 @@ What could not be verified from the binaries:
 Mbed TLS is offered under Apache-2.0 or GPL-2.0-or-later and Zstandard under
 BSD-3-Clause or GPL-2.0-only; both are used here under the first. The IANA time
 zone data behind the Unicode time zone tables is in the public domain.
-
-The TPC-H and TPC-DS data generators are in the server binary because the
-DuckDB library it links includes the tpch and tpcds extensions. Their terms
-come from the Transaction Processing Performance Council, not an open source
-license; both texts are below.
 
 `
 
