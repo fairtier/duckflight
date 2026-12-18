@@ -61,7 +61,7 @@ func jdbcDriverJar(ctx context.Context) (string, error) {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(max(delay, retryAfter)):
+		case <-time.After(max(delay, min(retryAfter, time.Minute))):
 		}
 	}
 	if err != nil {
@@ -85,13 +85,19 @@ func jdbcDriverJar(ctx context.Context) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
-	return path, os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
-// download fetches url. It says whether a failure is worth retrying (a
-// network error, 429 or a server error) and how long the server asked the
-// client to wait, if it said.
+// download fetches url, giving up after two minutes so that a stalled
+// connection is retried rather than using up the test's time. It says whether
+// a failure is worth retrying (a network error or timeout, 429 or a server
+// error) and how long the server asked the client to wait, if it said.
 func download(ctx context.Context, url string) (data []byte, retry bool, retryAfter time.Duration, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, 0, err

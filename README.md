@@ -595,6 +595,9 @@ go test -tags=duckdb_arrow ./internal/...
 
 # Iceberg integration tests (requires Docker)
 go test -tags=duckdb_arrow ./test/...
+
+# SQLAlchemy + ADBC and JDBC client tests (requires Docker)
+go test -tags="duckdb_arrow sqlalchemy_integration" ./test/...
 ```
 
 ## Project structure

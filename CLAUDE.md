@@ -496,8 +496,11 @@ All via environment variables. See README.md for the full table. Key ones:
   `jdbc_driver_test.go`. The test downloads the jar on the host into
   `$DUCKFLIGHT_TEST_CACHE` (default: `duckflight-test` in the user cache
   directory), checks it, and copies it into the container. CI caches that
-  directory keyed on `jdbc_driver_test.go`, so it reaches Maven Central only
-  when the pin changes; a download retries on 429 and server errors.
+  directory keyed on `jdbc_driver_test.go` and saves it even when the job
+  fails. Once master has saved it, runs reach Maven Central only when the pin
+  changes (a cache saved on a PR branch serves that PR only). A download has
+  a two-minute limit per attempt and retries on timeouts, 429 and server
+  errors.
 
 - **lake_stack_test.go** — `startLakeStack`: Lakekeeper + PostgreSQL + Silo
   (MinIO) in containers, shared by the Iceberg suite and the SQLAlchemy suite.

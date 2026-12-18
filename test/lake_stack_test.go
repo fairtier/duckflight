@@ -79,14 +79,13 @@ func startLakeStack(t *testing.T) *lakeStack {
 		// The module waits for /minio/health/live, which answers before the
 		// server has initialized its object layer and IAM; a client that
 		// comes in between gets "Server not initialized yet". Wait instead
-		// for the exact thing the next step needs: the admin client
-		// accepting the root credentials.
-		testcontainers.WithWaitStrategyAndDeadline(2*time.Minute,
+		// for the exact thing the next step needs: the server answering S3
+		// requests with the root credentials.
+		testcontainers.WithWaitStrategy(wait.ForAll(
 			wait.ForHTTP("/minio/health/cluster").WithPort("9000"),
 			wait.ForExec([]string{"mcli", "alias", "set", "local", "http://127.0.0.1:9000", minioUser, minioPassword}).
-				WithExitCode(0).
 				WithPollInterval(250*time.Millisecond),
-		),
+		).WithStartupTimeoutDefault(2*time.Minute).WithDeadline(2*time.Minute)),
 	)
 	req.NoError(err)
 
