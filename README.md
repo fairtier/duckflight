@@ -152,6 +152,10 @@ db, _ := sql.Open("flightsql", "grpc://localhost:31337")
 rows, _ := db.QueryContext(ctx, "SELECT * FROM lake.default.my_table LIMIT 10")
 ```
 
+BI tools: JDBC ones (DBeaver, Metabase) under [Authentication](#authentication) and
+[Parameters over JDBC](#parameters-over-jdbc); [Excel and Power BI](#excel-and-power-bi)
+have a section of their own.
+
 ## Authentication
 
 Three auth backends can be combined freely. With none configured, auth is disabled.
@@ -342,6 +346,103 @@ DuckFlight can't see any of these, so it can't refuse them:
 A `UBIGINT` parameter refuses negative numbers, and with them the numbers from
 2<sup>63</sup> on, which the driver sends as negative ones. For those, write
 `CAST(CAST(? AS VARCHAR) AS UBIGINT)` and use `setString`.
+
+## Excel and Power BI
+
+Both run on Windows only. There are two ways in:
+
+| | Driver | Excel | Power BI Desktop |
+|---|---|---|---|
+| ODBC | [Apache Arrow Flight SQL ODBC Driver](https://github.com/apache/arrow/releases/tag/apache-arrow-26.0.1) 26.0.1, `Apache-Arrow-Flight-SQL-ODBC-26.0.1-win64.msi`, 64-bit only | Data > Get Data > From Other Sources > From ODBC | Get Data > ODBC, Import only |
+| ADBC | The ADBC Flight SQL driver that Power BI Desktop ships, through a custom connector built from Microsoft's [DuckDB FlightSQL sample](https://github.com/microsoft/DataConnectors/tree/master/samples/DuckDbFlightSQL) | no | Import and DirectQuery |
+
+Both send a password or token, so serve them over TLS: DuckFlight's own
+(`TLS_CERT`/`TLS_KEY`) or a proxy in front of it that speaks HTTP/2 to it. Connect with a read-only
+login ([Read-only sessions](#read-only-sessions)): a report never needs to write.
+
+Tested on Linux with the same drivers against a DuckFlight with an Iceberg catalog,
+not in Excel or Power BI themselves.
+
+### ODBC (Excel, and Power BI in Import mode)
+
+After installing the MSI, from Get Data > ODBC:
+
+- **Data source name**: (None)
+- **Advanced options > Connection string**:
+  `driver={Apache Arrow Flight SQL ODBC Driver};host=duckflight.example.com;port=443;useEncryption=true`.
+  Add `trustedCerts=C:\path\to\ca.pem` for a certificate that Windows doesn't trust. The
+  driver's other options are in Arrow's
+  [connection-options.md](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/cpp/src/arrow/flight/sql/odbc/connection-options.md).
+- **Credentials**: Database, with the user and password of `AUTH_USERS`. For a token,
+  Default or Custom with `token=…` as the credential property, so that it doesn't end
+  up in the connection string saved with the workbook.
+
+The navigator lists the catalogs (`lake` and DuckDB's own `memory`, `system`, `temp`),
+then schemas and tables, with column types. Queries are sent as SQL with
+`"lake"."schema"."table"`.
+
+Tested with driver 26.0.1 built from source, unixODBC 2.3.12 and pyodbc 5.5.0: connect
+with user and password or a token, with and without TLS; list catalogs, schemas, tables
+and columns (DECIMAL with its precision and scale), the type list; queries with
+`ORDER BY`, `GROUP BY` and `LIMIT`; 10,000 rows; UTF-8 text including emoji; strings of
+5,000 characters; `BIGINT`, `INTEGER`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP`,
+`DECIMAL(18,2)`, `DECIMAL(38,9)`, `UUID`, `BLOB`, lists and structs.
+
+Limits, all in the driver:
+
+| | |
+|---|---|
+| Parameters (`?`) | Not supported by the driver: it has no `SQLBindParameter` or `SQLNumParams` |
+| Statements other than queries | Run only queries (`SELECT`, `WITH`, `FROM`, `SHOW`, `DESCRIBE`). The driver reads a statement's columns before running it, and crashes the application when there are none: DDL, `INSERT`, `PRAGMA`. Excel and Power BI send only queries of their own; this is about SQL typed into "SQL statement" |
+| Keys | `SQLPrimaryKeys` and `SQLForeignKeys` aren't implemented, so no relationships are detected |
+| `DECIMAL` | Always described as 19 digits wide, with the right scale. As text, a value below 10<sup>-6</sup> in a column with more than 6 decimals comes as `0E-9` or `1.00E-7`, which pyodbc can't parse |
+| `TIMESTAMPTZ` | Arrives as the UTC time, without a zone |
+| `TIME` | Wrong: 13:45:30.123456 arrives as 00:00:49.530123 (microseconds read as nanoseconds). Cast to `VARCHAR` |
+| `INTERVAL` | Refused ("Invalid conversion") |
+| Lists, structs | Arrive as JSON text |
+| Autocommit off | Refused; the driver has no transactions |
+
+### ADBC custom connector (Power BI, also DirectQuery)
+
+Power BI Desktop ships the ADBC Flight SQL driver (`libadbc_driver_flightsql.dll`);
+a connector built on `Adbc.Connection` uses it. Microsoft's
+[DuckDB FlightSQL sample](https://github.com/microsoft/DataConnectors/tree/master/samples/DuckDbFlightSQL)
+is such a connector, written for a DuckDB behind Flight SQL, and works with DuckFlight
+unchanged:
+
+1. Build it into a `.mez` with the Power Query SDK, and copy that to
+   `Documents\Power BI Desktop\Custom Connectors`.
+2. In Power BI Desktop, File > Options and settings > Options > Security > Data
+   Extensions: allow extensions to load without validation (it isn't signed), and restart.
+3. Get Data > DuckDb (FlightSQL). **Server** `duckflight.example.com:443` (the port is
+   needed: the connector assumes 32010), **Encryption** Enabled, **Database** `lake`
+   (or empty to see every catalog). Credentials: Username & Password, or API Key /
+   Bearer Token with the token.
+
+The connector browses with SQL (`SHOW DATABASES`, `information_schema`), not with Flight
+SQL's metadata calls, and folds Power Query steps into DuckDB SQL; tables are named
+`"schema"."table"`, which resolves in `lake` because every connection `USE`s
+`lake.default`. `TestIceberg_PowerBINavigation` sends its navigation SQL.
+
+Tested with the ADBC Flight SQL driver at the commit Power Query SDK tools 2.160.2 ship
+(arrow-adbc `86667c4d`, between ADBC 24 and 25, arrow-go 18.8.0): the 206 distinct
+statements of the sample's own recorded test run, on a read-only login, with and
+without TLS. 170 return exactly what DuckDB returns for the same SQL on the same tables.
+Of the other 36, two name a view and a `HUGEINT` column the test tables don't have, and
+33 fail the same way in DuckDB itself, so they are the sample's SQL, not DuckFlight's;
+the last is a NUL character:
+
+| Power Query step | Generated SQL that DuckDB refuses |
+|---|---|
+| Start or end of a day, month, quarter, year, hour | `day`, `month`, … as bare column names |
+| Rounding to digits (Sin, Cos, Log, Sqrt, … rounded; Ceiling) | `floor(x, n)`, `ceil(x, n)` |
+| Date or DateTime to a number | `CAST(date AS INTEGER)` |
+| DateTime arithmetic, durations | `timestampdiff`, `interval 1 Nanosecond` |
+| A literal with a NUL character in it | cut at the NUL before DuckDB sees it |
+
+Do such steps in a dbt model or after loading. Other limits: refreshing in the Power BI
+service needs an on-premises data gateway with the connector installed, and the sample
+is Microsoft's reference code, published as Beta.
 
 ## Bulk ingest
 

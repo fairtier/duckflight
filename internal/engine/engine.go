@@ -215,6 +215,14 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 	if cfg.S3Endpoint != "" {
 		attachSQL += ", ACCESS_DELEGATION_MODE 'none'"
 	}
+	// A listing of the lake's tables loads each table's schema. Lazily, the
+	// columns of a table this instance had not read yet are one placeholder
+	// "__" of type UNKNOWN, in information_schema.columns and in everything
+	// built on it: GetTables' table schemas, and the navigators of BI tools
+	// that ask with SQL (Power BI's ADBC connector). Costs up to one catalog
+	// request per table not in the extension's cache, eight at a time, whenever
+	// a schema's tables are scanned: information_schema, SHOW TABLES, GetTables.
+	attachSQL += ", TABLE_RESOLUTION 'eager'"
 	if readOnly {
 		// DuckDB then refuses INSERT/UPDATE/DELETE/CREATE/DROP/ALTER against
 		// the lake itself, whatever reaches the connection.

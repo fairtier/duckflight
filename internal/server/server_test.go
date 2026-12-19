@@ -595,6 +595,73 @@ func (s *DuckFlightSQLSuite) TestCommandGetTablesWithIncludedSchemas() {
 	s.Truef(array.RecordEqual(expected, rec), "expected: %s\ngot: %s", expected, rec)
 }
 
+// TestTableSchemaMatchesQuery pins GetTables' table schema to the types a query
+// of the same table returns. ODBC's SQLColumns and JDBC's getColumns read the
+// former, so a column that the table schema calls text while its rows arrive
+// as a decimal shows up in Excel's navigator as text. DECIMAL was exactly that:
+// information_schema spells it "DECIMAL(18,2)", which no case matched.
+func (s *DuckFlightSQLSuite) TestTableSchemaMatchesQuery() {
+	ctx := context.Background()
+	s.seedSQL(`DROP TABLE IF EXISTS typed_cols`)
+	s.seedSQL(`CREATE TABLE typed_cols (
+		b BOOLEAN, i8 TINYINT, i16 SMALLINT, i32 INTEGER, i64 BIGINT,
+		u8 UTINYINT, u16 USMALLINT, u32 UINTEGER, u64 UBIGINT, h HUGEINT, uh UHUGEINT,
+		f FLOAT, d DOUBLE, d4 DECIMAL(4,1), d18 DECIMAL(18,2), d38 DECIMAL(38,9), dflt DECIMAL,
+		s VARCHAR, s10 VARCHAR(10), blob BLOB, bits BIT, uuid UUID,
+		dt DATE, t TIME, tns TIME_NS, ttz TIMETZ,
+		ts TIMESTAMP, ts_s TIMESTAMP_S, ts_ms TIMESTAMP_MS, ts_ns TIMESTAMP_NS, tstz TIMESTAMPTZ,
+		iv INTERVAL,
+		-- Still text in the table schema, nested or dictionary in the rows:
+		lst INTEGER[], st STRUCT(x INTEGER), mp MAP(VARCHAR, INTEGER)
+	)`)
+	defer s.seedSQL(`DROP TABLE IF EXISTS typed_cols`)
+	stillText := map[string]bool{"lst": true, "st": true, "mp": true}
+
+	info, err := s.client.GetTables(ctx, &flightsql.GetTablesOpts{
+		TableNameFilterPattern: new("typed_cols"),
+		IncludeSchema:          true,
+	})
+	s.Require().NoError(err)
+	rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next(), "no table")
+	rec := rdr.RecordBatch()
+	s.Require().EqualValues(1, rec.NumRows())
+	tableSchema, err := flight.DeserializeSchema(rec.Column(4).(*array.Binary).Value(0), s.mem)
+	s.Require().NoError(err)
+
+	qinfo, err := s.client.Execute(ctx, "SELECT * FROM typed_cols")
+	s.Require().NoError(err)
+	qrdr, err := s.client.DoGet(ctx, qinfo.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer qrdr.Release()
+	querySchema := qrdr.Schema()
+
+	s.Require().Equal(querySchema.NumFields(), tableSchema.NumFields())
+	for i, qf := range querySchema.Fields() {
+		tf := tableSchema.Field(i)
+		s.Equal(qf.Name, tf.Name)
+		if stillText[tf.Name] {
+			s.Equal(arrow.BinaryTypes.String, tf.Type, tf.Name)
+			continue
+		}
+		s.Truef(arrow.TypeEqual(qf.Type, tf.Type), "%s: query returns %s, table schema says %s", tf.Name, qf.Type, tf.Type)
+	}
+
+	// SQLColumns' COLUMN_SIZE and DECIMAL_DIGITS of a decimal come from
+	// these keys, not from the Arrow type.
+	for name, want := range map[string][2]int32{"d4": {4, 1}, "d18": {18, 2}, "d38": {38, 9}, "dflt": {18, 3}} {
+		f, ok := tableSchema.FieldsByName(name)
+		s.Require().True(ok, name)
+		md := flightsql.ColumnMetadata{Data: &f[0].Metadata}
+		p, okP := md.Precision()
+		sc, okS := md.Scale()
+		s.True(okP && okS, name)
+		s.Equal(want, [2]int32{p, sc}, name)
+	}
+}
+
 func (s *DuckFlightSQLSuite) TestCommandGetTableTypes() {
 	ctx := context.Background()
 	info, err := s.client.GetTableTypes(ctx)
@@ -646,6 +713,108 @@ func (s *DuckFlightSQLSuite) TestCommandStatementUpdateDDL() {
 	info, err := s.client.Execute(ctx, "SELECT * FROM test_ddl_via_update")
 	s.NoError(err)
 	s.NotEmpty(info.Endpoint)
+}
+
+// TestPreparedFlightInfoSchema pins what the Arrow Flight SQL ODBC driver
+// (26.0.1, as Excel and Power BI load it) needs from a prepared query: it runs
+// every statement prepared, takes the result's columns from the FlightInfo of
+// its execution and crashed the application when that held no schema, and
+// takes a decimal's digits from the precision and scale keys only.
+func (s *DuckFlightSQLSuite) TestPreparedFlightInfoSchema() {
+	ctx := context.Background()
+	prep, err := s.client.Prepare(ctx, "SELECT CAST(1.5 AS DECIMAL(38,9)) AS d, 'x' AS t")
+	s.Require().NoError(err)
+	defer func() { _ = prep.Close(ctx) }()
+
+	info, err := prep.Execute(ctx)
+	s.Require().NoError(err)
+	s.Require().NotEmpty(info.Schema, "FlightInfo of a prepared query has no schema")
+	schema, err := flight.DeserializeSchema(info.Schema, s.mem)
+	s.Require().NoError(err)
+	s.Equal("d: decimal(38, 9), t: utf8", fieldTypes(schema))
+	for _, sc := range []*arrow.Schema{schema, prep.DatasetSchema()} {
+		fmd := sc.Field(0).Metadata
+		md := flightsql.ColumnMetadata{Data: &fmd}
+		p, okP := md.Precision()
+		sc2, okS := md.Scale()
+		s.True(okP && okS)
+		s.Equal([2]int32{38, 9}, [2]int32{p, sc2})
+	}
+	rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	rdr.Release()
+
+	// ADBC refuses a stream whose schema differs from the FlightInfo's. The
+	// probe's subquery would rename the second a to a_1; the stream doesn't.
+	for _, query := range []string{
+		"SELECT 1 AS a, 2 AS a",
+		"SELECT * FROM intTable x JOIN intTable y ON x.id = y.id",
+	} {
+		dup, err := s.client.Prepare(ctx, query)
+		s.Require().NoError(err, query)
+		info, err := dup.Execute(ctx)
+		s.Require().NoError(err, query)
+		s.Require().NotEmpty(info.Schema, query)
+		want, err := flight.DeserializeSchema(info.Schema, s.mem)
+		s.Require().NoError(err, query)
+		rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+		s.Require().NoError(err, query)
+		s.Equal(fieldTypes(want), fieldTypes(rdr.Schema()), query)
+		s.Equal(fieldTypes(want), fieldTypes(dup.DatasetSchema()), query)
+		rdr.Release()
+		s.NoError(dup.Close(ctx))
+	}
+
+	// After the table changed, the schema is that of the table now.
+	s.exec("CREATE TABLE fi_evolve (a INTEGER)")
+	defer s.exec("DROP TABLE fi_evolve")
+	evolve, err := s.client.Prepare(ctx, "SELECT * FROM fi_evolve")
+	s.Require().NoError(err)
+	defer func() { _ = evolve.Close(ctx) }()
+	s.exec("ALTER TABLE fi_evolve ADD COLUMN b VARCHAR")
+	info, err = evolve.Execute(ctx)
+	s.Require().NoError(err)
+	schema, err = flight.DeserializeSchema(info.Schema, s.mem)
+	s.Require().NoError(err)
+	s.Equal("a: int32, b: utf8", fieldTypes(schema))
+
+	// A statement that isn't a query has no schema to give, as before.
+	upd, err := s.client.Prepare(ctx, "INSERT INTO intTable (keyName) VALUES ('flightinfo')")
+	s.Require().NoError(err)
+	defer func() { _ = upd.Close(ctx) }()
+	s.Nil(upd.DatasetSchema())
+}
+
+// fieldTypes lists a schema as "name: type, ...".
+func fieldTypes(schema *arrow.Schema) string {
+	parts := make([]string, 0, schema.NumFields())
+	for _, f := range schema.Fields() {
+		parts = append(parts, f.Name+": "+f.Type.String())
+	}
+	return strings.Join(parts, ", ")
+}
+
+// TestSqlInfoCatalogUsage: the ODBC driver turns these into SQL_CATALOG_USAGE
+// and SQL_SCHEMA_USAGE, and reports 0 (catalogs not usable in a query) when
+// they are missing.
+func (s *DuckFlightSQLSuite) TestSqlInfoCatalogUsage() {
+	ctx := context.Background()
+	info, err := s.client.GetSqlInfo(ctx, []flightsql.SqlInfo{
+		flightsql.SqlInfoCatalogsSupportedActions, flightsql.SqlInfoSchemasSupportedActions,
+	})
+	s.Require().NoError(err)
+	rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	var got []uint32
+	for rdr.Next() {
+		names := rdr.RecordBatch().Column(0).(*array.Uint32)
+		for i := range names.Len() {
+			got = append(got, names.Value(i))
+		}
+	}
+	s.Require().NoError(rdr.Err())
+	s.ElementsMatch([]uint32{uint32(flightsql.SqlInfoCatalogsSupportedActions), uint32(flightsql.SqlInfoSchemasSupportedActions)}, got)
 }
 
 func (s *DuckFlightSQLSuite) TestCommandPreparedStatementQuery() {

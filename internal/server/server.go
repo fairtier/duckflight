@@ -216,6 +216,12 @@ func registerSqlInfo(srv *DuckFlightSQLServer) {
 	reg(flightsql.SqlInfoCatalogTerm, "database")
 	reg(flightsql.SqlInfoSchemaTerm, "schema")
 	reg(flightsql.SqlInfoCatalogAtStart, true)
+	// A catalog and a schema can qualify a table in any statement. Unset, the
+	// ODBC driver reports SQL_CATALOG_USAGE 0 to Excel and Power BI: catalog
+	// names not usable in queries. The bitmask is of procedures, indexes and
+	// privileges, which DuckDB has none of.
+	reg(flightsql.SqlInfoCatalogsSupportedActions, int32(0))
+	reg(flightsql.SqlInfoSchemasSupportedActions, int32(0))
 	reg(flightsql.SqlInfoSupportsColumnAliasing, true)
 	reg(flightsql.SqlInfoNullPlusNullIsNull, true)
 	reg(flightsql.SqlInfoSupportsTableCorrelationNames, true)

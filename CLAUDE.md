@@ -334,6 +334,31 @@ omitted catalog/schema filter does *not* narrow the result — narrowing to
 `current_database()` would hide ATTACHed catalogs, so the Iceberg lake would
 never appear in a client's schema tree.
 
+The lake is attached with `TABLE_RESOLUTION 'eager'`. The default, lazy, lists
+a table this DuckDB instance has not read yet with one placeholder column `__`
+of type `UNKNOWN`, in `information_schema.columns` and so in GetTables' table
+schemas too: a BI tool browsing a cold instance (after a restart; the read-only
+instance for any table only the main one has touched) saw one column of unknown
+type. Eager costs up to one catalog request per uncached table when tables are listed.
+`TestIceberg_ColumnsOfUnreadTable` fails without it. GetTables' table schema
+maps `information_schema` type names to the Arrow type a query of the column
+returns, and must keep agreeing with it (`TestTableSchemaMatchesQuery`): ODBC's
+SQLColumns, which Excel's navigator uses, reads it, and takes a decimal's size
+and digits only from the `ARROW:FLIGHT:SQL:PRECISION`/`SCALE` keys (for a
+result set, only the digits: the width is always 19).
+
+The same ODBC driver (26.0.1) runs every statement prepared, takes the result
+columns from the FlightInfo of `GetFlightInfoPreparedStatement`, and crashes
+the host application (Excel) when that has no schema. ADBC instead refuses a
+stream whose schema differs from that one, so `preparedResultSchema` probes
+afresh on the connection DoGet will use, takes the column names from DuckDB's
+prepare of the query itself (the probe's subquery renames duplicates: `a, a`
+becomes `a, a_1`), adds the decimal keys, and leaves the schema out when
+parameters are bound or anything doesn't add up (`TestPreparedFlightInfoSchema`).
+It also derives `SQL_CATALOG_USAGE` from `SqlInfoCatalogsSupportedActions`, so
+that one is registered (as 0: no procedures, indexes or privileges).
+What the driver can't do is in the README's "Excel and Power BI".
+
 **Write serialization.** `Engine.WriteMu` mutex exists but is currently unused
 in shipping code. DuckDB handles single-writer semantics per connection.
 
