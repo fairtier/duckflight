@@ -80,3 +80,34 @@ func decimalParam(stmt *duckdb.Stmt, n int) (width, scale uint8, err error) {
 	defer mapping.DestroyLogicalType(&lt)
 	return mapping.DecimalWidth(lt), mapping.DecimalScale(lt), nil
 }
+
+// ColumnNames returns the names of the columns query returns, as running it
+// names them, without running any of it. A schema probe can't tell them: it
+// wraps the query in a subquery, and DuckDB renames duplicate names there
+// (SELECT 1 AS a, 2 AS a comes back as a, a_1). Nil when DuckDB can't say,
+// as for a column of undecided type.
+func (ac *ArrowConn) ColumnNames(ctx context.Context, query string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prepared, err := ac.conn.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = prepared.Close() }()
+	stmt, ok := prepared.(*duckdb.Stmt)
+	if !ok {
+		return nil, errNotDuckDBStmt
+	}
+	n, err := stmt.ColumnCount()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, n)
+	for i := range names {
+		if names[i], err = stmt.ColumnName(i); err != nil {
+			return nil, err
+		}
+	}
+	return names, nil
+}

@@ -9,7 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -194,6 +198,94 @@ func (s *IcebergSuite) TestIcebergReadOnly_EngineBackstop() {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// TestIceberg_ColumnsOfUnreadTable lists the columns of a table that the
+// instance answering has never read: the read-only instance, for a table the
+// main one has just created. Attached lazily, DuckDB lists such a table with
+// one placeholder column "__" of type UNKNOWN, so BI tools that browse with
+// information_schema (Power BI) or with GetTables (ODBC, JDBC) showed one
+// column of unknown type until someone had queried the table.
+func (s *IcebergSuite) TestIceberg_ColumnsOfUnreadTable() {
+	ctx := context.Background()
+	_, err := s.client.ExecuteUpdate(ctx, "DROP TABLE IF EXISTS lake.default.unread_cols")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx,
+		"CREATE TABLE lake.default.unread_cols (id BIGINT, amount DECIMAL(18,2), paid_at TIMESTAMPTZ)")
+	s.Require().NoError(err)
+
+	got, err := s.query(s.roClient, `SELECT column_name || ' ' || data_type FROM information_schema.columns
+		WHERE table_catalog = 'lake' AND table_schema = 'default' AND table_name = 'unread_cols'
+		ORDER BY ordinal_position`)
+	s.Require().NoError(err)
+	s.Equal("id BIGINT;amount DECIMAL(18,2);paid_at TIMESTAMP WITH TIME ZONE", got)
+
+	_, err = s.client.ExecuteUpdate(ctx, "DROP TABLE IF EXISTS lake.default.unread_cols2")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, "CREATE TABLE lake.default.unread_cols2 (id BIGINT, amount DECIMAL(18,2))")
+	s.Require().NoError(err)
+	info, err := s.roClient.GetTables(ctx, &flightsql.GetTablesOpts{
+		Catalog:                ptr("lake"),
+		TableNameFilterPattern: ptr("unread_cols2"),
+		IncludeSchema:          true,
+	})
+	s.Require().NoError(err)
+	rdr, err := s.roClient.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next())
+	rec := rdr.RecordBatch()
+	s.Require().EqualValues(1, rec.NumRows())
+	schema, err := flight.DeserializeSchema(rec.Column(4).(*array.Binary).Value(0), memory.DefaultAllocator)
+	s.Require().NoError(err)
+	s.Equal("id: int64, amount: decimal(18, 2)", fieldList(schema))
+}
+
+func fieldList(schema *arrow.Schema) string {
+	parts := make([]string, 0, schema.NumFields())
+	for _, f := range schema.Fields() {
+		parts = append(parts, f.Name+": "+f.Type.String())
+	}
+	return strings.Join(parts, ", ")
+}
+
+// TestIceberg_PowerBINavigation sends what Microsoft's DuckDB FlightSQL
+// connector for Power BI sends (samples/DuckDbFlightSQL in
+// microsoft/DataConnectors, as its recorded diagnostics show it): plain SQL
+// through the ADBC Flight SQL driver, no Flight SQL metadata calls. It browses
+// Database > Schema > Table with SHOW DATABASES and information_schema, reads
+// a table's columns and primary key, then queries the table by a two-part
+// name, which resolves because every connection USEs lake.default. Read-only,
+// as a report should connect.
+func (s *IcebergSuite) TestIceberg_PowerBINavigation() {
+	ctx := context.Background()
+	_, err := s.client.ExecuteUpdate(ctx, "DROP TABLE IF EXISTS lake.default.bi_nav")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx,
+		"CREATE TABLE lake.default.bi_nav (id BIGINT, customer VARCHAR, amount DECIMAL(18,2), paid_at TIMESTAMPTZ)")
+	s.Require().NoError(err)
+	_, err = s.client.ExecuteUpdate(ctx, `INSERT INTO lake.default.bi_nav VALUES
+		(1, 'Žluťoučký kůň', 1234.50, TIMESTAMPTZ '2026-01-15 09:30:00+01:00'),
+		(2, NULL, -0.01, NULL)`)
+	s.Require().NoError(err)
+
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT count(*) FROM (SHOW DATABASES) WHERE database_name = 'lake'", "1"},
+		{"SELECT schema_name AS Name FROM information_schema.schemata WHERE catalog_name = 'lake' AND schema_name = 'default'", "default"},
+		{"SELECT table_name AS Name, table_type FROM information_schema.tables WHERE table_catalog = 'lake' AND table_schema = 'default' AND table_name = 'bi_nav'", "bi_nav,BASE TABLE"},
+		{
+			"SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_catalog = 'lake' AND table_schema = 'default' AND table_name = 'bi_nav' ORDER BY ordinal_position",
+			"id,BIGINT,YES;customer,VARCHAR,YES;amount,DECIMAL(18,2),YES;paid_at,TIMESTAMP WITH TIME ZONE,YES",
+		},
+		{"SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_catalog = kcu.table_catalog AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_catalog = 'lake' AND tc.table_schema = 'default' AND tc.table_name = 'bi_nav' ORDER BY kcu.ordinal_position", ""},
+		{`select "id", "customer", "amount" from "default"."bi_nav" order by "id" LIMIT 1000`, "1,Žluťoučký kůň,1234.5;2,(null),-0.01"},
+		{`select sum("amount") as "C1" from "default"."bi_nav"`, "1234.49"},
+		{`SELECT * FROM (select count(*) as n from bi_nav) AS "_" WHERE 0 = 1`, ""},
+	} {
+		got, err := s.query(s.roClient, c.sql)
+		s.Require().NoError(err, c.sql)
+		s.Equal(c.want, got, c.sql)
+	}
+}
 
 // TestIcebergReadOnly_SecretRotation covers RECONCILE_SQL_PATH's job on the
 // read-only instance: a secret replaced after the lockdown takes effect there

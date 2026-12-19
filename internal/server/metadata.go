@@ -312,7 +312,9 @@ func (s *DuckFlightSQLServer) buildBatchTableSchemas(
 	var sb strings.Builder
 	sb.WriteString(
 		"SELECT table_catalog, table_schema, table_name, " +
-			"column_name, data_type, numeric_precision, numeric_scale " +
+			"column_name, data_type, numeric_precision, numeric_scale, " +
+			// A TIMESTAMPTZ arrives in the connection's time zone.
+			"current_setting('TimeZone') " +
 			"FROM information_schema.columns WHERE (table_catalog, table_schema, table_name) IN (")
 	for i := range n {
 		if i > 0 {
@@ -349,6 +351,7 @@ func (s *DuckFlightSQLServer) buildBatchTableSchemas(
 		colTypes := rec.Column(4).(*array.String)
 		colPrec := rec.Column(5).(*array.Int32)
 		colScale := rec.Column(6).(*array.Int32)
+		timeZone := rec.Column(7).(*array.String)
 
 		for i := 0; i < int(rec.NumRows()); i++ {
 			key := tableKey{
@@ -374,12 +377,21 @@ func (s *DuckFlightSQLServer) buildBatchTableSchemas(
 				scale = colScale.Value(i)
 			}
 
+			typ := duckDBDataTypeToArrow(dataType, precision, scale)
+			if ts, ok := typ.(*arrow.TimestampType); ok && ts.TimeZone != "" && !timeZone.IsNull(i) {
+				typ = &arrow.TimestampType{Unit: ts.Unit, TimeZone: strings.Clone(timeZone.Value(i))}
+			}
 			mdBuilder := flightsql.NewColumnMetadataBuilder()
 			mdBuilder.TypeName(dataType)
+			// ODBC's SQLColumns takes a decimal's size and digits from
+			// these keys only, not from the Arrow type.
+			if dec, ok := typ.(*arrow.Decimal128Type); ok {
+				mdBuilder.Precision(dec.Precision).Scale(dec.Scale)
+			}
 
 			tf.fields = append(tf.fields, arrow.Field{
 				Name:     name,
-				Type:     duckDBDataTypeToArrow(dataType, precision, scale),
+				Type:     typ,
 				Nullable: true,
 				Metadata: mdBuilder.Metadata(),
 			})
@@ -396,8 +408,18 @@ func (s *DuckFlightSQLServer) buildBatchTableSchemas(
 	return result, nil
 }
 
-// duckDBDataTypeToArrow maps a DuckDB data_type string to an arrow.DataType.
+// duckDBDataTypeToArrow maps information_schema.columns.data_type to the
+// Arrow type a query of the column returns, so that a client which reads
+// GetTables' table schema (ODBC SQLColumns, JDBC getColumns, ADBC GetObjects)
+// gets the type the rows will arrive in. DuckDB spells a decimal with its
+// precision and scale ("DECIMAL(18,2)"); precision and scale are
+// information_schema's own columns of the same name. Nested, enum and other
+// types without a fixed name stay text here although a query returns them
+// nested: TestTableSchemaMatchesQuery lists them.
 func duckDBDataTypeToArrow(dataType string, precision, scale int32) arrow.DataType {
+	if strings.HasPrefix(dataType, "DECIMAL(") {
+		dataType = "DECIMAL"
+	}
 	switch dataType {
 	case "BOOLEAN":
 		return arrow.FixedWidthTypes.Boolean
@@ -423,14 +445,22 @@ func duckDBDataTypeToArrow(dataType string, precision, scale int32) arrow.DataTy
 		return arrow.PrimitiveTypes.Float64
 	case "VARCHAR":
 		return arrow.BinaryTypes.String
-	case "BLOB":
+	case "BLOB", "BIT":
 		return arrow.BinaryTypes.Binary
 	case "DATE":
 		return arrow.FixedWidthTypes.Date32
-	case "TIME":
+	case "TIME", "TIME WITH TIME ZONE":
 		return arrow.FixedWidthTypes.Time64us
+	case "TIME_NS":
+		return arrow.FixedWidthTypes.Time64ns
 	case "TIMESTAMP":
 		return &arrow.TimestampType{Unit: arrow.Microsecond}
+	case "TIMESTAMP_S":
+		return &arrow.TimestampType{Unit: arrow.Second}
+	case "TIMESTAMP_MS":
+		return &arrow.TimestampType{Unit: arrow.Millisecond}
+	case "TIMESTAMP_NS":
+		return &arrow.TimestampType{Unit: arrow.Nanosecond}
 	case "TIMESTAMP WITH TIME ZONE":
 		return &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}
 	case "DECIMAL":

@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -298,7 +299,10 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 	}
 	defer rdr.Release()
 
-	result.DatasetSchema = rdr.Schema()
+	result.DatasetSchema = withDecimalMetadata(rdr.Schema())
+	if named, ok := withTopLevelNames(ctx, ac, query, result.DatasetSchema); ok {
+		result.DatasetSchema = named
+	}
 	return result, nil
 }
 
@@ -314,21 +318,129 @@ func (s *DuckFlightSQLServer) ClosePreparedStatement(
 
 // GetFlightInfoPreparedStatement returns FlightInfo for a prepared statement query.
 func (s *DuckFlightSQLServer) GetFlightInfoPreparedStatement(
-	_ context.Context,
+	ctx context.Context,
 	cmd flightsql.PreparedStatementQuery,
 	desc *flight.FlightDescriptor,
 ) (*flight.FlightInfo, error) {
 	handle := string(cmd.GetPreparedStatementHandle())
-	if _, ok := s.preparedStmts.Load(handle); !ok {
+	val, ok := s.preparedStmts.Load(handle)
+	if !ok {
 		return nil, status.Error(codes.InvalidArgument, "prepared statement not found")
 	}
 
-	return &flight.FlightInfo{
+	info := &flight.FlightInfo{
 		Endpoint:         []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: desc.Cmd}}},
 		FlightDescriptor: desc,
 		TotalRecords:     -1,
 		TotalBytes:       -1,
-	}, nil
+	}
+	if schema := s.preparedResultSchema(ctx, val.(*preparedStatement)); schema != nil {
+		info.Schema = flight.SerializeSchema(schema, s.Alloc)
+	}
+	return info, nil
+}
+
+// preparedResultSchema is the schema DoGet will stream for ps, or nil when it
+// can't be told for certain.
+//
+// The Arrow Flight SQL ODBC driver (26.0.1), which Excel and Power BI's ODBC
+// connector load, runs every query as a prepared statement and takes the
+// result's columns from this FlightInfo; without a schema it crashes the
+// application. ADBC, on the other hand, refuses a stream whose schema differs
+// from it, so a wrong one is worse than none. Hence a fresh probe on the
+// connection DoGet will use (the table or the session's time zone may have
+// changed since the prepare), the names as the query itself gives them, and
+// nothing for a statement with bound parameters (SELECT ? takes its type from
+// them), which the ODBC driver never sends.
+func (s *DuckFlightSQLServer) preparedResultSchema(ctx context.Context, ps *preparedStatement) *arrow.Schema {
+	if len(ps.getParams()) > 0 || s.checkReadOnlySQL(ctx, ps.query) != nil {
+		return nil
+	}
+	ctx, span := s.tracer.Start(ctx, "prepared.schema", trace.WithAttributes(dbSystem))
+	defer span.End()
+	if s.queryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.queryTimeout)
+		defer cancel()
+	}
+
+	ac, release, err := s.resolveConn(ctx, ps)
+	if err != nil {
+		return nil
+	}
+	defer release()
+	// As in CreatePreparedStatement: only queries reach the probe, and only
+	// a probe that can't do more than the query.
+	if !ac.HasProbeableSchema(ctx, ps.query) {
+		return nil
+	}
+	probe := engine.SchemaProbe(ps.query)
+	if errors.Join(s.checkReadOnlySQL(ctx, probe), s.checkWrappedProbe(ctx, ac, probe)) != nil {
+		return nil
+	}
+	rdr, err := ac.Arrow.QueryContext(ctx, probe)
+	if err != nil {
+		// Executing the query reports the error.
+		span.AddEvent("prepared.schema_unavailable")
+		return nil
+	}
+	defer rdr.Release()
+	if named, ok := withTopLevelNames(ctx, ac, ps.query, withDecimalMetadata(rdr.Schema())); ok {
+		return named
+	}
+	span.AddEvent("prepared.schema_names_unavailable")
+	return nil
+}
+
+// withTopLevelNames gives a probe's schema the column names query itself
+// returns, which differ where the probe's subquery renamed duplicates. Not ok
+// when they can't be had or the counts disagree.
+func withTopLevelNames(ctx context.Context, ac *engine.ArrowConn, query string, schema *arrow.Schema) (*arrow.Schema, bool) {
+	names, err := ac.ColumnNames(ctx, query)
+	if err != nil || len(names) != schema.NumFields() {
+		return nil, false
+	}
+	fields := schema.Fields()
+	changed := false
+	for i := range fields {
+		if fields[i].Name != names[i] {
+			fields[i].Name = names[i]
+			changed = true
+		}
+	}
+	if !changed {
+		return schema, true
+	}
+	md := schema.Metadata()
+	return arrow.NewSchema(fields, &md), true
+}
+
+// withDecimalMetadata adds the Flight SQL precision and scale keys to every
+// decimal column. The ODBC driver takes a decimal's digits after the point
+// from these keys only, not from the Arrow type: without them a result column
+// of DECIMAL(38,9) is described with none. (Its width the driver reports as
+// 19 whatever the keys say, except in SQLColumns.)
+func withDecimalMetadata(schema *arrow.Schema) *arrow.Schema {
+	fields := schema.Fields()
+	changed := false
+	for i, f := range fields {
+		dec, ok := f.Type.(arrow.DecimalType)
+		if !ok {
+			continue
+		}
+		md := flightsql.NewColumnMetadataBuilder()
+		md.Precision(dec.GetPrecision()).Scale(dec.GetScale())
+		add := md.Metadata()
+		// Copies: Keys and Values are the field's own slices.
+		fields[i].Metadata = arrow.NewMetadata(
+			slices.Concat(f.Metadata.Keys(), add.Keys()), slices.Concat(f.Metadata.Values(), add.Values()))
+		changed = true
+	}
+	if !changed {
+		return schema
+	}
+	md := schema.Metadata()
+	return arrow.NewSchema(fields, &md)
 }
 
 // DoGetPreparedStatement executes a prepared statement query and streams results.
