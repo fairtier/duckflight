@@ -150,6 +150,16 @@ spec:
             - name: S3_URL_STYLE
               value: {{ .Values.s3.urlStyle | quote }}
             {{- end }}
+            {{- if and .Values.auth.disabled (or .Values.auth.existingSecret .Values.auth.readOnlyTokensSecret.name .Values.oidc.issuer) }}
+            {{- fail "auth.disabled cannot be combined with auth.existingSecret, auth.readOnlyTokensSecret or oidc.issuer" }}
+            {{- end }}
+            {{- if and .Values.oidc.issuer (not .Values.oidc.audience) }}
+            {{- fail "oidc.issuer needs oidc.audience" }}
+            {{- end }}
+            {{- if .Values.auth.disabled }}
+            - name: AUTH_DISABLED
+              value: "true"
+            {{- end }}
             {{- if .Values.auth.existingSecret }}
             - name: AUTH_TOKENS
               valueFrom:

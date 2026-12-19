@@ -121,6 +121,12 @@ func run() error {
 		return err
 	}
 
+	s3Endpoint, s3DisableSSL, err := config.ParseS3Endpoint(os.Getenv("S3_ENDPOINT"), os.Getenv("S3_USE_SSL"))
+	if err != nil {
+		slog.Error("invalid configuration", slog.String("error", err.Error()))
+		return err
+	}
+
 	cfg := &config.Config{
 		MaxThreads:          maxThreads,
 		QueryTimeout:        envOr("QUERY_TIMEOUT", "30s"),
@@ -131,7 +137,8 @@ func run() error {
 		IcebergClientID:     os.Getenv("ICEBERG_CLIENT_ID"),
 		IcebergClientSecret: os.Getenv("ICEBERG_CLIENT_SECRET"),
 		IcebergOAuth2URI:    os.Getenv("ICEBERG_OAUTH2_URI"),
-		S3Endpoint:          os.Getenv("S3_ENDPOINT"),
+		S3Endpoint:          s3Endpoint,
+		S3DisableSSL:        s3DisableSSL,
 		S3AccessKey:         os.Getenv("S3_ACCESS_KEY"),
 		S3SecretKey:         os.Getenv("S3_SECRET_KEY"),
 		S3Region:            os.Getenv("S3_REGION"),
@@ -199,6 +206,7 @@ func run() error {
 		return err
 	}
 	authCfg := auth.Config{
+		Disabled:             envBool("AUTH_DISABLED"),
 		Users:                users,
 		JWTSecret:            []byte(os.Getenv("AUTH_JWT_SECRET")),
 		JWTTTL:               jwtTTL,
@@ -244,9 +252,7 @@ func run() error {
 	if m := ratelimit.Middleware(rateLimitRPS, rateLimitBurst); m != nil {
 		middlewares = append(middlewares, *m)
 	}
-	if authMW != nil {
-		middlewares = append(middlewares, *authMW)
-	}
+	middlewares = append(middlewares, *authMW)
 
 	grpcOpts := []grpc.ServerOption{
 		grpc.StatsHandler(otelgrpc.NewServerHandler(
@@ -305,11 +311,8 @@ func run() error {
 
 	// One unambiguous line about the security posture, so an open server is
 	// never something you have to infer from a missing log entry.
-	if authMW == nil {
-		slog.Warn("AUTH DISABLED — every network peer can execute arbitrary SQL; set AUTH_USERS, AUTH_TOKENS or OIDC_ISSUER")
-		if cfg.ReadOnly != nil {
-			slog.Warn("READ_ONLY_SESSIONS is set but auth is disabled; no request can be read-only without a credential")
-		}
+	if authCfg.Disabled {
+		slog.Warn("AUTH DISABLED (AUTH_DISABLED=true) — every network peer can execute arbitrary SQL; only the x-duckflight-read-only header makes a request read-only")
 	} else {
 		slog.Info("auth enabled", slog.String("backends", strings.Join(authCfg.Backends(), ",")),
 			slog.Bool("read_only_sessions", cfg.ReadOnly != nil))

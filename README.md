@@ -111,7 +111,8 @@ All configuration is via environment variables:
 | `AUTH_JWT_SECRET`       |                 | HMAC secret signing handshake-issued JWTs (used when `AUTH_USERS` is set; min 32 bytes; auto-generated with a warning if unset) |
 | `AUTH_JWT_TTL`          | `1h`            | Lifetime of handshake-issued JWTs                                                                                      |
 | `OIDC_ISSUER`           |                 | OIDC issuer URL; enables JWT validation against its JWKS                                                               |
-| `OIDC_AUDIENCE`         |                 | Optional; if set, JWT `aud` claim must contain this value                                                              |
+| `OIDC_AUDIENCE`         |                 | Required with `OIDC_ISSUER`: the JWT `aud` claim must contain this value. Without it any token the issuer minted for another client would be accepted, so the server refuses to start |
+| `AUTH_DISABLED`         | `false`         | `true`/`1` to run **without authentication**: every network peer runs any SQL. Without it the server refuses to start unless `AUTH_TOKENS`, `AUTH_USERS`, `AUTH_READONLY_TOKENS` or `OIDC_ISSUER` gives it a credential to check. Exclusive with all of them |
 | `RATE_LIMIT_RPS`        | `0`             | Max requests per second (0 = disabled)                                                                                 |
 | `RATE_LIMIT_BURST`      | `0`             | Burst size (0 = defaults to RPS value)                                                                                 |
 | `TLS_CERT`              |                 | Path to TLS certificate file (PEM). Must be set together with `TLS_KEY`                                                |
@@ -122,7 +123,8 @@ All configuration is via environment variables:
 | `ICEBERG_CLIENT_ID`     |                 | OAuth2 client ID for catalog auth                                                                                      |
 | `ICEBERG_CLIENT_SECRET` |                 | OAuth2 client secret                                                                                                   |
 | `ICEBERG_OAUTH2_URI`    |                 | OAuth2 token endpoint                                                                                                  |
-| `S3_ENDPOINT`           |                 | S3-compatible storage endpoint                                                                                         |
+| `S3_ENDPOINT`           |                 | S3-compatible storage endpoint, `host[:port]`; `http://host:port` or `https://host:port` names the scheme             |
+| `S3_USE_SSL`            | `true`          | `false`/`0` for plain HTTP to a bare `S3_ENDPOINT`. TLS unless asked otherwise; disagreeing with the endpoint's scheme refuses startup |
 | `S3_ACCESS_KEY`         |                 | S3 access key                                                                                                          |
 | `S3_SECRET_KEY`         |                 | S3 secret key                                                                                                          |
 | `S3_REGION`             |                 | S3 region                                                                                                              |
@@ -158,7 +160,10 @@ have a section of their own.
 
 ## Authentication
 
-Three auth backends can be combined freely. With none configured, auth is disabled.
+Three auth backends can be combined freely. With none configured the server
+refuses to start, unless `AUTH_DISABLED=true` says that it should take no
+credentials at all — so a missing Secret or an empty variable stops the server
+instead of opening it to every peer.
 
 Examples below use [databow](https://github.com/columnar-tech/databow), an ADBC CLI client.
 
@@ -201,7 +206,10 @@ The server refuses to start on a malformed value rather than falling back to a
 default: a typo in `AUTH_USERS`, `RATE_LIMIT_RPS` or `MAX_RESULT_BYTES` would
 otherwise silently disable authentication, rate limiting or the result cap. It
 logs one explicit line at startup saying which auth backends are active, or
-`AUTH DISABLED` when none are.
+`AUTH DISABLED` with `AUTH_DISABLED=true`.
+
+A handshake-issued token is accepted only while its user is still in
+`AUTH_USERS`: removing a user ends its tokens at once, not after `AUTH_JWT_TTL`.
 
 If the catalog, its token endpoint or the OIDC issuer isn't up yet, the server
 waits for it up to 10 minutes before it listens, and logs what it is waiting
@@ -450,6 +458,11 @@ ADBC's `adbc_ingest` (Flight SQL `CommandStatementIngest`) writes Arrow data
 into a table: in the Iceberg catalog, which is the default, or in DuckDB's own
 `memory` database.
 
+Use it, not `executemany` over a prepared `INSERT`, for anything large: one
+call binds at most 100,000 parameter rows or 16 MiB of Arrow data
+(`ResourceExhausted` beyond that), because bound rows are held in memory until
+the statement is closed.
+
 ```python
 with conn.cursor() as cur:
     cur.adbc_ingest("orders", table, mode="create_append")  # lake."default".orders
@@ -483,7 +496,10 @@ opt out:
   that runs both trusted queries and queries written by an AI agent. The header
   only ever takes privileges away; `false`/`0`/absent leave the credential's
   mode, any other value is refused (`InvalidArgument`) rather than guessed at.
-  OIDC tokens have no read-only mapping yet; use the header.
+  OIDC tokens have no read-only mapping yet; use the header. With
+  `AUTH_DISABLED` the header is the only way to a read-only session, and it
+  works there too: such a request is served read-only, or refused
+  (`FailedPrecondition`) when read-only sessions are off.
 
 ```bash
 AUTH_TOKENS="$RW_TOKEN" AUTH_READONLY_TOKENS="$AGENT_TOKEN" ./duckflight
@@ -505,7 +521,9 @@ A read-only request:
    that instance (`internal/sqlguard`, on a third, empty, isolated DuckDB
    instance): only what parses as a SELECT is allowed — `SELECT`, `WITH … SELECT`,
    `FROM tbl`, `VALUES`, `DESCRIBE`, `SHOW`, `SUMMARIZE`, plain `EXPLAIN` —
-   a script only if every statement is; table functions by allowlist (generators,
+   and only **one statement** as DuckDB's parser splits the text the engine
+   will run, so a script is refused whole, even one of SELECTs; `EXPLAIN` must
+   come first (no comment before it) and be followed by whitespace; table functions by allowlist (generators,
    `duckdb_*` catalog functions, `iceberg_snapshots`/`iceberg_metadata`), no
    `read_*`/`glob`/`query()`/`duckdb_secrets()`/`getenv`/`FROM 'path'` scans.
    A refusal is `PermissionDenied` with a reason naming the construct; a syntax

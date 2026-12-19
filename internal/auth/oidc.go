@@ -23,6 +23,9 @@ type oidcVerifier struct {
 }
 
 func newOIDCVerifier(ctx context.Context, issuer, audience string) (*oidcVerifier, error) {
+	if audience == "" {
+		return nil, errors.New("OIDC_AUDIENCE is required with OIDC_ISSUER: without it a token the issuer minted for any other client would be accepted")
+	}
 	jwksURI, err := discoverJWKS(ctx, issuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc discovery: %w", err)
@@ -48,11 +51,9 @@ var oidcSigningMethods = []string{
 func (v *oidcVerifier) verify(token string) (string, error) {
 	opts := []jwt.ParserOption{
 		jwt.WithIssuer(v.issuer),
+		jwt.WithAudience(v.audience),
 		jwt.WithExpirationRequired(),
 		jwt.WithValidMethods(oidcSigningMethods),
-	}
-	if v.audience != "" {
-		opts = append(opts, jwt.WithAudience(v.audience))
 	}
 	var claims jwt.RegisteredClaims
 	_, err := jwt.ParseWithClaims(token, &claims, v.jwks.Keyfunc, opts...)

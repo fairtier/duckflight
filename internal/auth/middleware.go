@@ -121,9 +121,15 @@ const (
 )
 
 // Config bundles every auth backend the server can be wired with. Any nil/zero
-// field disables that backend; if all are zero, Middleware returns nil and
-// auth is effectively off.
+// field disables that backend. At least one backend is required unless
+// Disabled says, explicitly, that the server takes no credentials at all.
 type Config struct {
+	// Disabled runs the server without authentication (AUTH_DISABLED): every
+	// network peer may run any SQL. Only ever an explicit choice — a server
+	// with no backend configured and Disabled unset refuses to start, so a
+	// missing Secret can never quietly produce an open server. Exclusive
+	// with every backend below.
+	Disabled bool
 	// Users maps username → password for the Handshake basic-auth flow.
 	Users map[string]string
 	// JWTSecret signs/verifies HS256 tokens issued during Handshake.
@@ -166,11 +172,23 @@ func (c Config) Backends() []string {
 	return out
 }
 
-// Middleware builds the Flight ServerMiddleware. Returns nil when no backend
-// is configured (auth disabled).
+// ErrNoBackend is Middleware's answer to a Config with no backend that does
+// not say Disabled.
+var ErrNoBackend = errors.New("no auth backend configured: set AUTH_TOKENS, AUTH_USERS or OIDC_ISSUER, " +
+	"or AUTH_DISABLED=true to run without authentication")
+
+// Middleware builds the Flight ServerMiddleware. It never returns nil: with
+// cfg.Disabled it is the anonymous middleware, which authenticates nobody but
+// still honors [ReadOnlyHeader].
 func Middleware(cfg Config) (*flight.ServerMiddleware, error) {
-	if len(cfg.Users) == 0 && len(cfg.StaticTokens) == 0 && len(cfg.ReadOnlyStaticTokens) == 0 && cfg.OIDC == nil {
-		return nil, nil
+	hasBackend := len(cfg.Users) > 0 || len(cfg.StaticTokens) > 0 || len(cfg.ReadOnlyStaticTokens) > 0 || cfg.OIDC != nil
+	switch {
+	case cfg.Disabled && (hasBackend || len(cfg.ReadOnlyUsers) > 0):
+		return nil, errors.New("AUTH_DISABLED is set together with an auth backend; choose one")
+	case cfg.Disabled:
+		return anonymousMiddleware(), nil
+	case !hasBackend:
+		return nil, ErrNoBackend
 	}
 
 	v := &validator{
@@ -489,6 +507,11 @@ func (v *validator) identify(ctx context.Context, token string) (Identity, strin
 		// A token with a server-stamped sid needs no cookie. An old token
 		// minted before the sid claim existed is exactly the "no stamped
 		// sid" case the cookie exists for.
+		// A token outlives the AUTH_USERS entry it was issued for: removing a
+		// user has to end its tokens too, not only its next handshake.
+		if _, ok := v.users[sub]; !ok {
+			return Identity{}, "", status.Error(codes.Unauthenticated, "jwt: unknown user")
+		}
 		if sid != "" {
 			return Identity{
 				Subject:       sub,
@@ -542,12 +565,56 @@ func IdentityFromContext(ctx context.Context) (Identity, bool) {
 	return id, ok
 }
 
-// ReadOnlyFromContext reports whether the authenticated request is read-only.
-// False when auth is disabled: without a credential there is nothing to mark
-// read-only, so an unauthenticated server has no read-only sessions.
+// ReadOnlyFromContext reports whether the request is read-only: its
+// credential is, or it asked to be with [ReadOnlyHeader]. With auth disabled
+// only the header can make a request read-only, and it does.
 func ReadOnlyFromContext(ctx context.Context) bool {
+	if ro, _ := ctx.Value(anonymousReadOnlyCtxKey{}).(bool); ro {
+		return true
+	}
 	id, _ := IdentityFromContext(ctx)
 	return id.ReadOnly
+}
+
+// anonymousReadOnlyCtxKey marks a read-only request on a server without
+// authentication. It is not an [Identity]: IdentityFromContext keeps saying
+// "unauthenticated", which is what decides the anonymous session behavior.
+type anonymousReadOnlyCtxKey struct{}
+
+// anonymousMiddleware is the middleware of a server with AUTH_DISABLED. It
+// authenticates nobody, and still applies [ReadOnlyHeader]: a caller that asks
+// for a read-only session gets one (or a refusal), never a read-write one.
+func anonymousMiddleware() *flight.ServerMiddleware {
+	withHeader := func(ctx context.Context) (context.Context, error) {
+		ro, err := readOnlyRequested(ctx)
+		if err != nil || !ro {
+			return ctx, err
+		}
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("auth.read_only", true))
+		return context.WithValue(ctx, anonymousReadOnlyCtxKey{}, true), nil
+	}
+	return &flight.ServerMiddleware{
+		Unary: func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if grpcutil.IsHealthMethod(info.FullMethod) {
+				return handler(ctx, req)
+			}
+			ctx, err := withHeader(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return handler(ctx, req)
+		},
+		Stream: func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if grpcutil.IsHealthMethod(info.FullMethod) {
+				return handler(srv, ss)
+			}
+			ctx, err := withHeader(ss.Context())
+			if err != nil {
+				return err
+			}
+			return handler(srv, &wrappedStream{ServerStream: ss, ctx: ctx})
+		},
+	}
 }
 
 // SessionIDFromContext returns the session id of the authenticated request,
@@ -559,6 +626,9 @@ func SessionIDFromContext(ctx context.Context) string {
 
 // NewOIDCVerifier exposes oidc construction so cmd/server can build it during
 // startup. Errors here should fail-fast.
+//
+// The audience is required: without it every token the issuer signs for any
+// of its clients would be accepted here.
 func NewOIDCVerifier(ctx context.Context, issuer, audience string) (*oidcVerifier, error) {
 	if issuer == "" {
 		return nil, errors.New("issuer required")

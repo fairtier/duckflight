@@ -203,3 +203,17 @@ func (g *Guard) serialize(ctx context.Context, query string) (*astResult, error)
 	}
 	return &res, nil
 }
+
+// countStatements reports how many statements DuckDB's parser splits query
+// into. A query it cannot split is a [*ParseError]. Callers hold g.mu.
+func (g *Guard) countStatements(query string) (int, error) {
+	var stmts bindings.ExtractedStatements
+	n := bindings.ExtractStatements(g.conn, query, &stmts)
+	defer bindings.DestroyExtracted(&stmts)
+	if n == 0 {
+		if msg := bindings.ExtractStatementsError(stmts); msg != "" {
+			return 0, &ParseError{Msg: msg}
+		}
+	}
+	return int(n), nil
+}

@@ -21,11 +21,15 @@ type Config struct {
 
 	// Storage credentials — optional, for when catalog doesn't vend credentials
 	// S3-compatible storage
-	S3Endpoint  string // e.g. http://minio:9000
+	S3Endpoint  string // host[:port], e.g. minio:9000 (see [ParseS3Endpoint])
 	S3AccessKey string
 	S3SecretKey string
 	S3Region    string
 	S3URLStyle  string // "path" for MinIO, "vhost" for AWS (default)
+	// S3DisableSSL talks to S3Endpoint over plain HTTP. Off (TLS) unless
+	// asked for, so a Config built without it never sends the S3 key in
+	// the clear.
+	S3DisableSSL bool
 
 	// Extensions
 	ExtensionDir string // custom extension_directory for pre-installed extensions

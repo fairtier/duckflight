@@ -132,6 +132,7 @@ func (s *SQLAlchemySuite) SetupSuite() {
 		IcebergEndpoint:  s.lake.catalogURL,
 		IcebergWarehouse: warehouseName,
 		S3Endpoint:       s.lake.s3Endpoint,
+		S3DisableSSL:     true, // MinIO in a container speaks plain HTTP
 		S3AccessKey:      minioUser,
 		S3SecretKey:      minioPassword,
 		S3Region:         "local-01",

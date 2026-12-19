@@ -157,9 +157,14 @@ that, after booting like the main one with the lake attached `READ_ONLY`, sets
 `allowed_directories`, `enable_external_access=false` and
 `lock_configuration=true`. Those are instance-wide and one-way, hence a second
 instance rather than a second pool. Every SQL-bearing RPC first runs
-`sqlguard.CheckReadOnly`: `json_serialize_sql` (which only serializes SELECT
-nodes) on the guard's own isolated instance, then an AST walk — table
-functions by allowlist, a scalar denylist, no path-like replacement scans.
+`sqlguard.CheckReadOnly`: exactly one statement as `duckdb_extract_statements`
+splits the original text (a script is refused whole), then
+`json_serialize_sql` (which only serializes SELECT nodes) on the guard's own
+isolated instance, then an AST walk — table functions by allowlist, a scalar
+denylist, no path-like replacement scans. `EXPLAIN` is the one place the guard
+lexes by hand, and it lexes nothing but ASCII whitespace and the keyword: a
+comment lexer there once ended `--` at `\n` only while DuckDB also ends it at
+`\r`, and checked a different statement than the engine ran.
 Transactions remember their plane; a request may only use a transaction of
 its own plane. No read-only setting ⇒ no second instance and no behavior
 change; a read-only request without the instance ⇒ `FailedPrecondition`.
@@ -295,7 +300,10 @@ so a missing target table shows up there, not on the first batch.
 
 **Prepared statements.** Query-string-based with bind parameters applied at
 execute time (`DoGetPreparedStatement` binds the last parameter row through
-DuckDB's positional bind; `DoPutPreparedStatementUpdate` loops all rows). A
+DuckDB's positional bind; `DoPutPreparedStatementUpdate` loops all rows). One DoPut binds at most
+`maxParamRows` (100,000) rows and `maxParamBytes` (16 MiB of Arrow data), else
+`ResourceExhausted`: the rows are kept as Go values with the statement until it
+is closed or reaped, and bulk loading belongs to ingestion. A
 statement created inside a Flight transaction records its `transaction_id` and
 executes on that transaction's connection, so a rollback actually undoes it.
 The schema probe wraps the query in `SELECT * FROM (…) LIMIT 0` rather than
@@ -365,7 +373,11 @@ in shipping code. DuckDB handles single-writer semantics per connection.
 **Middleware order** (`cmd/server/main.go`): recovery (outer) → logging → rate
 limit → auth (inner). Recovery is outermost because gRPC does not recover
 handler panics — one panic anywhere below it would otherwise kill the process
-and every in-flight query with it. Rate limiting sits *above* auth so that
+and every in-flight query with it. It covers the handler's goroutine only: every
+goroutine that feeds a DoGet stream defers `recoverStream` as well, and code
+there must not assert a concrete Arrow string type, because a client's own
+`SET produce_arrow_string_view`/`arrow_large_buffer_size` changes what DuckDB
+returns on its session (`stringColumn`, `conformColumns`). Rate limiting sits *above* auth so that
 signature verification and JWKS lookups are themselves rate limited. Health
 RPCs bypass both auth and the rate limiter: probes can't carry tokens, and
 shedding a probe turns a load spike into a restart loop.
@@ -499,7 +511,11 @@ All via environment variables. See README.md for the full table. Key ones:
 - `ICEBERG_*` — Iceberg REST Catalog connection (optional)
 - `S3_*` — S3 storage credentials (optional, for when catalog doesn't vend
   credentials)
-- `AUTH_TOKENS` — comma-separated bearer tokens (empty = auth disabled)
+- `AUTH_TOKENS` — comma-separated bearer tokens. With no auth backend at all
+  the server refuses to start; `AUTH_DISABLED=true` is the only way to run
+  open, and the read-only header still works there (`auth.anonymousMiddleware`)
+- `OIDC_ISSUER` needs `OIDC_AUDIENCE`; `S3_ENDPOINT` is TLS unless
+  `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — global token-bucket rate limiter (0 =
   disabled)
 - `LOG_LEVEL` — slog level (DEBUG, INFO, WARN, ERROR)

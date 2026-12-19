@@ -530,6 +530,7 @@ func (s *DuckFlightSQLServer) DoGetStatement(
 			)
 			streamSpan.End()
 		}()
+		defer recoverStream(queryCtx, ch, streamSpan)
 
 		for metered.Next() {
 			rec := metered.RecordBatch()

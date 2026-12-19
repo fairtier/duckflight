@@ -26,10 +26,12 @@ const (
 	allow verdict = iota
 	deny
 	parseErr
+	// refuse is deny or parseErr: refused, whichever way DuckDB words it.
+	refuse
 )
 
 func (v verdict) String() string {
-	return [...]string{"allow", "deny", "parse error"}[v]
+	return [...]string{"allow", "deny", "parse error", "refused"}[v]
 }
 
 func classify(err error) verdict {
@@ -70,10 +72,12 @@ func TestCheckReadOnly(t *testing.T) {
 		{"show all tables", "SHOW ALL TABLES", allow, ""},
 		{"summarize", "SUMMARIZE lake.ns.tbl", allow, ""},
 		{"explain select", "EXPLAIN SELECT * FROM lake.ns.tbl", allow, ""},
-		{"explain after comment", "/* why */ EXPLAIN -- plan\n SELECT 1", allow, ""},
+		{"explain then a comment", "EXPLAIN -- plan\n SELECT 1", allow, ""},
+		{"explain then a block comment", "EXPLAIN /* plan */ SELECT 1", allow, ""},
+		{"explain with leading whitespace", " \t\r\n EXPLAIN\r\nSELECT 1", allow, ""},
 		{"leading comments", "-- a comment\n/* another /* nested */ one */ SELECT 1", allow, ""},
 		{"trailing line comment", "SELECT 1 -- done", allow, ""},
-		{"multiple selects", "SELECT 1; SELECT 2;", allow, ""},
+		{"one select with trailing semicolons", "SELECT 1;;", allow, ""},
 		{"parameters", "SELECT * FROM lake.ns.tbl WHERE id = ? AND name = $2", allow, ""},
 		{"range table function", "SELECT * FROM range(10)", allow, ""},
 		{"catalog introspection", "SELECT * FROM duckdb_tables() JOIN information_schema.columns USING (table_name)", allow, ""},
@@ -122,17 +126,56 @@ func TestCheckReadOnly(t *testing.T) {
 		{"explain analyze of a write", "EXPLAIN ANALYZE INSERT INTO t VALUES (1)", deny, "EXPLAIN ANALYZE"},
 		{"explain analyze of a select", "EXPLAIN ANALYZE SELECT 1", deny, "EXPLAIN ANALYZE"},
 		{"explain analyse spelling", "explain analyse select 1", deny, "EXPLAIN ANALYZE"}, //nolint:misspell // DuckDB keyword
-		{"explain analyze behind a comment", "EXPLAIN /* x */ ANALYZE SELECT 1", deny, "EXPLAIN ANALYZE"},
+		{"explain analyze behind a comment", "EXPLAIN /* x */ ANALYZE SELECT 1", refuse, ""},
 		{"explain options", "EXPLAIN (ANALYZE) SELECT 1", deny, "options"},
 		{"explain of a write", "EXPLAIN INSERT INTO t VALUES (1)", deny, "only SELECT"},
-		{"explain then a second statement", "EXPLAIN SELECT 1; SELECT 2", deny, "only statement"},
-		{"explain then a write", "EXPLAIN SELECT 1; DROP TABLE t", deny, "only SELECT"},
+		{"explain then a second statement", "EXPLAIN SELECT 1; SELECT 2", deny, "one statement"},
+		{"explain then a write", "EXPLAIN SELECT 1; DROP TABLE t", deny, "one statement"},
+		{"comment before explain", "/* why */ EXPLAIN SELECT 1", deny, "only SELECT"},
+		{"explain options without a space", "EXPLAIN(ANALYZE) SELECT 1", deny, "EXPLAIN"},
+		{"explain then a comment without a space", "EXPLAIN--x\nSELECT 1", deny, "EXPLAIN"},
+		{"explain with nothing", "EXPLAIN", refuse, ""},
+		{"explain then only a comment", "EXPLAIN -- nothing", refuse, ""},
 
-		// --- multi-statement scripts
-		{"select then insert", "SELECT 1; INSERT INTO t VALUES (1)", deny, "only SELECT"},
-		{"insert then select", "INSERT INTO t VALUES (1); SELECT 1", deny, "only SELECT"},
-		{"select then load", "SELECT 1; LOAD httpfs", deny, "only SELECT"},
-		{"select then attach", "SELECT 1;ATTACH 'x.db'", deny, "only SELECT"},
+		// --- multi-statement scripts: refused whole, whatever they contain
+		{"multiple selects", "SELECT 1; SELECT 2;", deny, "one statement"},
+		{"select then insert", "SELECT 1; INSERT INTO t VALUES (1)", deny, "one statement"},
+		{"insert then select", "INSERT INTO t VALUES (1); SELECT 1", deny, "one statement"},
+		{"select then load", "SELECT 1; LOAD httpfs", deny, "one statement"},
+		{"select then attach", "SELECT 1;ATTACH 'x.db'", deny, "one statement"},
+
+		// --- the comment-lexing bypass: DuckDB ends a `--` comment at '\r'
+		// as well as '\n', so text this package once took for a comment
+		// was a statement to the engine.
+		{"cr ends a comment: copy then explain", "-- x\rCOPY (SELECT * FROM lake.default.t) TO 's3://b/x';\nEXPLAIN SELECT 1", deny, "one statement"},
+		{"cr ends a comment: explain analyze script", "EXPLAIN --x\rANALYZE INSERT INTO t VALUES (1);\nSELECT 1", deny, "one statement"},
+		{"cr ends a comment: hidden explain analyze", "EXPLAIN --x\rANALYZE\nSELECT 1", refuse, ""},
+		{"cr ends a comment: hidden explain analyze of a write", "EXPLAIN --x\rANALYZE INSERT INTO t\nSELECT 1", refuse, ""},
+		{"crlf after a comment", "EXPLAIN --x\r\nANALYZE INSERT INTO t\nSELECT 1", refuse, ""},
+		{"cr ends a comment: hidden copy", "-- x\rCOPY (SELECT 1) TO 's3://b/x'\n", deny, "only SELECT"},
+		{"cr in a leading comment of a select", "-- x\rDROP TABLE t;\nSELECT 1", deny, "one statement"},
+		{"cr: second statement after explain", "EXPLAIN SELECT 1 --x\r; DROP TABLE t", deny, "one statement"},
+		{"form feed does not end a comment", "EXPLAIN SELECT 1 --x\f; DROP TABLE t", allow, ""},
+		{"vertical tab does not end a comment", "SELECT 1 --x\v; DROP TABLE t", allow, ""},
+		{"block comment hides nothing", "EXPLAIN /* x\r */ ANALYZE SELECT 1", refuse, ""},
+		{"nested block comment then a script", "/* a /* b */ c */ SELECT 1; DROP TABLE t", deny, "one statement"},
+		{"block comment before explain then a script", "/* x */ EXPLAIN SELECT 1; DROP TABLE t", deny, "one statement"},
+
+		// --- Unicode spaces: DuckDB reads several as spaces (U+00A0,
+		// U+3000, U+200B, U+FEFF), this package reads none of them, so they
+		// must never hide or join a token.
+		{"nbsp inside a select", "SELECT\u00a01", allow, ""},
+		{"nbsp after explain", "EXPLAIN\u00a0SELECT 1", deny, "only SELECT"},
+		{"nbsp before explain", "\u00a0EXPLAIN SELECT 1", deny, "only SELECT"},
+		{"nbsp before analyze", "EXPLAIN \u00a0ANALYZE SELECT 1", refuse, ""},
+		{"nbsp before analyze of a write", "EXPLAIN \u00a0ANALYZE INSERT INTO t VALUES (1)", refuse, ""},
+		{"ideographic space before analyze", "EXPLAIN \u3000ANALYZE SELECT 1", refuse, ""},
+		{"zero-width space before analyze", "EXPLAIN \u200bANALYZE SELECT 1", refuse, ""},
+		{"byte order mark before analyze", "EXPLAIN \ufeffANALYZE SELECT 1", refuse, ""},
+		{"nbsp before options", "EXPLAIN \u00a0(ANALYZE) SELECT 1", refuse, ""},
+		{"nbsp script", "SELECT 1;\u00a0DROP TABLE t", deny, "one statement"},
+		{"line separator in a comment", "EXPLAIN SELECT 1 --x\u2028; DROP TABLE t", allow, ""},
+		{"next line in a comment", "EXPLAIN SELECT 1 --x\u0085; DROP TABLE t", allow, ""},
 
 		// --- the function hole: file, URL and SQL-in-a-string access
 		{"read_text environ", "SELECT * FROM read_text('/proc/self/environ')", deny, "read_text"},
@@ -172,7 +215,11 @@ func TestCheckReadOnly(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := g.CheckReadOnly(context.Background(), tc.sql)
-			if got := classify(err); got != tc.want {
+			got := classify(err)
+			if tc.want == refuse && (got == deny || got == parseErr) {
+				got = refuse
+			}
+			if got != tc.want {
 				t.Fatalf("CheckReadOnly(%q) = %v (%v), want %v", tc.sql, got, err, tc.want)
 			}
 			if tc.match != "" && !strings.Contains(err.Error(), tc.match) {

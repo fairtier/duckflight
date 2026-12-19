@@ -15,15 +15,21 @@ import (
 //
 // The policy, in the order it is applied:
 //
+//  0. One statement. The text must be exactly one
+//     statement as DuckDB's own parser splits it (duckdb_extract_statements,
+//     on the text exactly as the client sent it, which is the text the
+//     engine runs). A script is refused whole, whatever it contains, so a
+//     difference between what is checked and what runs can never smuggle in
+//     a second statement.
+//
 //  1. Statement type. Only what DuckDB parses as a SELECT node is allowed:
 //     SELECT, WITH … SELECT, VALUES, FROM-first `FROM tbl`, set operations,
 //     DESCRIBE, SHOW, SUMMARIZE (DuckDB rewrites all three to a SELECT over a
 //     SHOW_REF). json_serialize_sql refuses every other statement type, which
 //     is what makes this an allowlist decided by the parser rather than by
 //     keyword matching: `WITH x AS (…) INSERT …` is an INSERT to DuckDB and is
-//     refused. A script passes only if every statement in it does.
-//     A plain `EXPLAIN <select>` is allowed as a single statement; EXPLAIN
-//     ANALYZE is not, because it executes the statement it explains.
+//     refused. A plain `EXPLAIN <select>` is allowed; EXPLAIN ANALYZE is not,
+//     because it executes the statement it explains.
 //
 //  2. Table functions, by allowlist ([allowedTableFunctions]). A SELECT can
 //     read files or URLs through read_csv/read_text/read_parquet/glob/…, and
@@ -49,6 +55,14 @@ func (g *Guard) CheckReadOnly(ctx context.Context, query string) error {
 		return errClosed
 	}
 
+	switch n, err := g.countStatements(query); {
+	case err != nil:
+		return err
+	case n == 0:
+		return &Violation{Reason: "empty query"}
+	case n > 1:
+		return &Violation{Reason: "only one statement at a time is allowed"}
+	}
 	body, explain, err := stripExplain(query)
 	if err != nil {
 		return err
@@ -70,10 +84,14 @@ func (g *Guard) CheckReadOnly(ctx context.Context, query string) error {
 		return &Violation{Reason: res.ErrorMessage}
 	}
 	switch {
+	case len(res.Statements) == 0 && explain:
+		return &Violation{Reason: "EXPLAIN needs a statement to explain"}
 	case len(res.Statements) == 0:
 		return &Violation{Reason: "empty query"}
-	case explain && len(res.Statements) != 1:
-		return &Violation{Reason: "EXPLAIN must be the only statement"}
+	case len(res.Statements) != 1:
+		// Unreachable after countStatements; kept so this function never
+		// passes a script even if that check changes.
+		return &Violation{Reason: "only one statement at a time is allowed"}
 	}
 	for _, raw := range res.Statements {
 		var node any
@@ -183,16 +201,37 @@ func looksLikePath(s string) bool {
 }
 
 // stripExplain recognizes a leading EXPLAIN and returns the statement it
-// explains. The text is only ever narrowed here, never widened: what is
-// returned must still pass the parser-based check on its own, so a mistake in
-// this lexing can only refuse a statement, not admit one.
+// explains, which the caller then checks as a statement of its own.
+//
+// The engine runs the original text, so the returned body must be exactly the
+// tokens DuckDB reads after EXPLAIN. That holds only because this function
+// lexes nothing but ASCII whitespace and the keyword itself: comments, quotes
+// and Unicode spaces are all inside the body, where DuckDB's parser reads them
+// the same way whether or not EXPLAIN precedes them. A hand-written comment
+// lexer here once ended `--` comments at '\n' only, while DuckDB also ends
+// them at '\r', which let `EXPLAIN --x\rANALYZE INSERT …\nSELECT 1` pass as
+// `SELECT 1` and run an INSERT. So:
+//
+//   - a comment or anything but ASCII whitespace before EXPLAIN means the text
+//     is not taken as an EXPLAIN at all; DuckDB then judges the whole text,
+//     and refuses it as not a SELECT;
+//   - EXPLAIN must be followed by ASCII whitespace, and the body must not
+//     start with what would make DuckDB read options or ANALYZE.
 func stripExplain(query string) (body string, explain bool, err error) {
-	rest := skipSpaceAndComments(query)
+	rest := strings.TrimLeft(query, asciiSpace)
 	kw, after := leadingWord(rest)
 	if !strings.EqualFold(kw, "EXPLAIN") {
 		return query, false, nil
 	}
-	after = skipSpaceAndComments(after)
+	if after == "" || !strings.ContainsRune(asciiSpace, rune(after[0])) {
+		if after != "" && isIdentByte(after[0]) {
+			// EXPLAIN1, EXPLAIN_x, EXPLAINé: a longer identifier, not the
+			// keyword. DuckDB judges the whole text.
+			return query, false, nil
+		}
+		return "", true, &Violation{Reason: "EXPLAIN must be followed by a space and the statement it explains"}
+	}
+	after = strings.TrimLeft(after, asciiSpace)
 	next, _ := leadingWord(after)
 	switch {
 	case strings.EqualFold(next, "ANALYZE"), strings.EqualFold(next, "ANALYSE"): //nolint:misspell // DuckDB accepts the British spelling
@@ -203,50 +242,22 @@ func stripExplain(query string) (body string, explain bool, err error) {
 	return after, true, nil
 }
 
+// asciiSpace is the whitespace stripExplain skips. DuckDB treats all of it as
+// whitespace (and more: some Unicode spaces), so skipping it never hides a
+// token from the check.
+const asciiSpace = " \t\r\n\f\v"
+
+// isIdentByte reports whether b continues an identifier in DuckDB's scanner:
+// a letter, digit, underscore, dollar sign, or any byte of a multi-byte UTF-8
+// character.
+func isIdentByte(b byte) bool {
+	return b == '_' || b == '$' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
+}
+
 func leadingWord(s string) (word, rest string) {
 	i := 0
 	for i < len(s) && (s[i] == '_' || s[i] >= 'a' && s[i] <= 'z' || s[i] >= 'A' && s[i] <= 'Z') {
 		i++
 	}
 	return s[:i], s[i:]
-}
-
-// skipSpaceAndComments drops leading whitespace, `--` line comments and
-// (nested) `/* */` block comments, the way DuckDB's Postgres-derived scanner
-// treats them.
-func skipSpaceAndComments(s string) string {
-	for {
-		s = strings.TrimLeft(s, " \t\r\n\f\v")
-		switch {
-		case strings.HasPrefix(s, "--"):
-			if i := strings.IndexByte(s, '\n'); i >= 0 {
-				s = s[i+1:]
-			} else {
-				return ""
-			}
-		case strings.HasPrefix(s, "/*"):
-			depth, i := 0, 0
-			for i < len(s) {
-				switch {
-				case strings.HasPrefix(s[i:], "/*"):
-					depth++
-					i += 2
-				case strings.HasPrefix(s[i:], "*/"):
-					depth--
-					i += 2
-				default:
-					i++
-				}
-				if depth == 0 {
-					break
-				}
-			}
-			if depth != 0 {
-				return s // unterminated: leave it for the parser to reject
-			}
-			s = s[i:]
-		default:
-			return s
-		}
-	}
 }
