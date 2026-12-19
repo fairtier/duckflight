@@ -393,7 +393,7 @@ Limits, all in the driver:
 | | |
 |---|---|
 | Parameters (`?`) | Not supported by the driver: it has no `SQLBindParameter` or `SQLNumParams` |
-| Statements other than queries | Run only queries (`SELECT`, `WITH`, `FROM`, `SHOW`, `DESCRIBE`). The driver reads a statement's columns before running it, and crashes the application when there are none: DDL, `INSERT`, `PRAGMA`. Excel and Power BI send only queries of their own; this is about SQL typed into "SQL statement" |
+| Statements other than queries | Run only queries (`SELECT`, `WITH`, `FROM`, `SHOW`, `DESCRIBE`). The driver reads a statement's columns before running it, and crashes the application when there are none: DDL, `INSERT`, `PRAGMA`, and SQL of several statements. Excel and Power BI send only queries of their own; this is about SQL typed into "SQL statement" |
 | Keys | `SQLPrimaryKeys` and `SQLForeignKeys` aren't implemented, so no relationships are detected |
 | `DECIMAL` | Always described as 19 digits wide, with the right scale. As text, a value below 10<sup>-6</sup> in a column with more than 6 decimals comes as `0E-9` or `1.00E-7`, which pyodbc can't parse |
 | `TIMESTAMPTZ` | Arrives as the UTC time, without a zone |

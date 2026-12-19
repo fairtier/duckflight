@@ -358,6 +358,11 @@ func (s *DuckFlightSQLServer) preparedResultSchema(ctx context.Context, ps *prep
 	}
 	ctx, span := s.tracer.Start(ctx, "prepared.schema", trace.WithAttributes(dbSystem))
 	defer span.End()
+	if s.queryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.queryTimeout)
+		defer cancel()
+	}
 
 	ac, release, err := s.resolveConn(ctx, ps)
 	if err != nil {
@@ -383,6 +388,7 @@ func (s *DuckFlightSQLServer) preparedResultSchema(ctx context.Context, ps *prep
 	if named, ok := withTopLevelNames(ctx, ac, ps.query, withDecimalMetadata(rdr.Schema())); ok {
 		return named
 	}
+	span.AddEvent("prepared.schema_names_unavailable")
 	return nil
 }
 
