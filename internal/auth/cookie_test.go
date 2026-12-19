@@ -158,7 +158,7 @@ func TestIdentifyLocalJWTSidBeatsCookie(t *testing.T) {
 	secret := []byte("0123456789abcdef0123456789abcdef")
 	ca, err := newCookieAuthority(secret)
 	require.NoError(t, err)
-	v := &validator{local: newLocalJWT(secret, time.Hour), cookies: ca}
+	v := &validator{users: map[string]string{"alice": "pw"}, local: newLocalJWT(secret, time.Hour), cookies: ca}
 
 	_, cookieVal, err := ca.mint()
 	require.NoError(t, err)

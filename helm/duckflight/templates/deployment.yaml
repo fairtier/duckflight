@@ -150,6 +150,10 @@ spec:
             - name: S3_URL_STYLE
               value: {{ .Values.s3.urlStyle | quote }}
             {{- end }}
+            {{- if .Values.auth.disabled }}
+            - name: AUTH_DISABLED
+              value: "true"
+            {{- end }}
             {{- if .Values.auth.existingSecret }}
             - name: AUTH_TOKENS
               valueFrom:

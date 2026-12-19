@@ -167,3 +167,47 @@ func (s *DuckFlightSQLSuite) TestDescribedParametersRoundTrip() {
 	s.Equal(codes.InvalidArgument, status.Code(insert(`[{"4": 1e39}]`)))
 	s.Equal("3", one("SELECT count(*) FROM bound WHERE ?::INTEGER = 1", `[{"1": 1}]`), "a refused row was stored")
 }
+
+// TestParameterRowsLimit pins that one call cannot bind an unbounded number
+// of parameter rows: they are kept in memory with the statement, and an
+// unlimited upload could grow the process until it was killed.
+func (s *DuckFlightSQLSuite) TestParameterRowsLimit() {
+	ctx := context.Background()
+	schema := arrow.NewSchema([]arrow.Field{{Name: "1", Type: arrow.PrimitiveTypes.Int64, Nullable: true}}, nil)
+	bind := func(prep *flightsql.PreparedStatement, n int) {
+		bldr := array.NewInt64Builder(s.mem)
+		defer bldr.Release()
+		for i := range n {
+			bldr.Append(int64(i))
+		}
+		col := bldr.NewArray()
+		defer col.Release()
+		rec := array.NewRecordBatch(schema, []arrow.Array{col}, int64(n))
+		defer rec.Release()
+		prep.SetParameters(rec)
+	}
+
+	query, err := s.client.Prepare(ctx, "SELECT $1::BIGINT")
+	s.Require().NoError(err)
+	defer func() { s.Require().NoError(query.Close(ctx)) }()
+	bind(query, 100_001)
+	_, err = query.Execute(ctx)
+	s.Require().Equal(codes.ResourceExhausted, status.Code(err), "%v", err)
+
+	update, err := s.client.Prepare(ctx, "SELECT $1::BIGINT WHERE false")
+	s.Require().NoError(err)
+	defer func() { s.Require().NoError(update.Close(ctx)) }()
+	bind(update, 100_001)
+	_, err = update.ExecuteUpdate(ctx)
+	s.Require().Equal(codes.ResourceExhausted, status.Code(err), "%v", err)
+
+	// At the limit it still works.
+	bind(query, 100_000)
+	info, err := query.Execute(ctx)
+	s.Require().NoError(err)
+	rdr, err := s.client.DoGet(ctx, info.Endpoint[0].Ticket)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next())
+	s.Require().Equal("99999", rdr.RecordBatch().Column(0).ValueStr(0))
+}

@@ -33,6 +33,8 @@ iceberg:
   existingSecret: "iceberg-credentials"  # must have client-id, client-secret keys
 
 s3:
+  # host[:port], TLS by default; http://host:port for plain HTTP (a MinIO in
+  # the cluster, say). Maps to S3_ENDPOINT.
   endpoint: ""
   existingSecret: ""  # must have access-key, secret-key keys
   region: ""
@@ -66,9 +68,11 @@ reconcileSql:
   existingSecret: ""
   key: "reconcile.sql"
 
-# Refuse a client-issued INSTALL/LOAD sent as a single statement. Best-effort,
-# not a security boundary: multi-statement SQL is not inspected. Provision
-# extensions through the baked extension directory and reconcile SQL.
+# Refuse a client-issued INSTALL/LOAD/UPDATE EXTENSIONS, alone or anywhere in
+# a multi-statement script (DuckDB's parser splits the script before any of it
+# runs). Only covers extensions: for a caller that must not write or reach
+# files and the network, use a read-only credential. Provision extensions
+# through the baked extension directory and reconcile SQL.
 rejectClientExtensions: false
 
 # DuckDB spill directory. Without one, an in-memory engine errors on
@@ -83,8 +87,16 @@ tempDir:
   maxMiB: 0
 
 auth:
-  # Optional Secret containing static bearer tokens, basic-auth users, and the
-  # JWT signing key. Recognized keys (all optional):
+  # The server refuses to start without a credential to check: give it
+  # existingSecret (or oidc.issuer), or set disabled. A missing Secret or
+  # empty keys therefore stop the pod instead of opening it to every peer.
+  #
+  # disabled: true runs WITHOUT authentication (AUTH_DISABLED): anyone who can
+  # reach the port runs any SQL. Only for a local or otherwise closed network.
+  # Exclusive with existingSecret and oidc.
+  disabled: false
+  # Secret containing static bearer tokens, basic-auth users, and the
+  # JWT signing key. Recognized keys (each optional, at least one needed):
   #   auth-tokens           — comma-separated opaque bearer tokens
   #   auth-readonly-tokens  — comma-separated bearer tokens whose sessions are
   #                           read-only (see readOnly below); setting this key
@@ -130,7 +142,7 @@ readOnly:
 
 oidc:
   issuer: ""    # full issuer URL; enables OIDC bearer-token acceptance
-  audience: ""  # optional; if set, JWT `aud` must match
+  audience: ""  # required with issuer: the JWT `aud` must match
 
 rateLimit:
   rps: 0      # requests per second (0 = disabled)

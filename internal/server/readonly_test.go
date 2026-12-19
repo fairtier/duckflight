@@ -138,7 +138,6 @@ func TestReadOnlySessions(t *testing.T) {
 					"SELECT 42":                         "42",
 					"FROM range(3) SELECT count(*)":     "3",
 					"WITH x AS (SELECT 2 AS a) FROM x":  "2",
-					"SELECT 1; SELECT 7":                "7",
 					"SELECT current_setting('threads')": "2",
 				} {
 					got, err := queryString(ctx, c, q)
@@ -185,6 +184,11 @@ func TestReadOnlySessions(t *testing.T) {
 					"SELECT * FROM query('SELECT 1')",
 					"SELECT * FROM duckdb_secrets()",
 					"SELECT 1; DROP TABLE rw_only",
+					"SELECT 1; SELECT 7",
+					// DuckDB ends a `--` comment at '\r' too; the check
+					// once did not, and passed these as EXPLAIN SELECT 1.
+					"-- x\rCOPY (SELECT 1) TO '/tmp/duckflight-ro-cr-leak.csv';\nEXPLAIN SELECT 1",
+					"EXPLAIN --x\rANALYZE COPY (SELECT 1) TO '/tmp/duckflight-ro-cr-leak.csv';\nSELECT 1",
 				} {
 					_, err := c.Execute(ctx, q)
 					requireCode(t, codes.PermissionDenied, err, "execute %q", q)
@@ -330,10 +334,9 @@ func TestReadOnlyRequestWithoutReadOnlyEngine(t *testing.T) {
 }
 
 // TestReadOnlyMultiStatement pins how the read-only boundary meets scripts.
-// The statement check is applied to the whole text, so every statement of a
-// script is classified and one refused statement anywhere refuses all of it
-// before any of it runs; a script that passes runs on the locked-down
-// instance. Read-write sessions on the same server keep the run-once
+// A read-only request is one statement as DuckDB's parser splits the text it
+// was sent, so a script is refused whole before any of it runs, even one of
+// SELECTs only. Read-write sessions on the same server keep the run-once
 // behavior: a script's leading statements are not executed twice.
 func TestReadOnlyMultiStatement(t *testing.T) {
 	f := newReadOnlyFixture(t, true)
@@ -388,14 +391,13 @@ func TestReadOnlyMultiStatement(t *testing.T) {
 		require.Equal(t, "0", got)
 	})
 
-	t.Run("read-only script runs on the locked-down instance", func(t *testing.T) {
-		got, err := queryString(ctx, ro,
-			"SELECT 1; SELECT current_setting('enable_external_access')::VARCHAR || ',' || current_setting('lock_configuration')::VARCHAR")
+	t.Run("read-only refuses a script of SELECTs", func(t *testing.T) {
+		_, err := queryString(ctx, ro, "SELECT 1; SELECT 2")
+		requireCode(t, codes.PermissionDenied, err)
+		// One statement with trailing semicolons is still one statement.
+		got, err := queryString(ctx, ro, "SELECT 3;;")
 		require.NoError(t, err)
-		require.Equal(t, "false,true", got)
-		// The read-write instance's table is not visible from a script either.
-		_, err = queryString(ctx, ro, "SELECT 1; SELECT count(*) FROM ms_rw")
-		require.Error(t, err)
+		require.Equal(t, "3", got)
 	})
 
 	t.Run("read-write scripts run once", func(t *testing.T) {

@@ -25,6 +25,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql/schema_ref"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/fairtier/duckflight/internal/engine"
 	"github.com/fairtier/duckflight/internal/otelutil"
 	"go.opentelemetry.io/otel/attribute"
@@ -101,14 +103,21 @@ func (s *DuckFlightSQLServer) streamMetadata(
 			span.SetAttributes(attribute.Int64(attrRows, rows))
 			span.End()
 		}()
+		defer recoverStream(ctx, ch, span)
 
 		for rdr.Next() {
 			rec := rdr.RecordBatch()
-			cols := make([]arrow.Array, rec.NumCols())
-			for i := range cols {
-				cols[i] = rec.Column(i)
+			cols, err := conformColumns(s.Alloc, schema.Fields(), rec)
+			if err != nil {
+				otelutil.RecordError(span, err)
+				select {
+				case ch <- flight.StreamChunk{Err: status.Errorf(codes.Internal, "metadata: %s", err)}:
+				case <-ctx.Done():
+				}
+				return
 			}
 			out := array.NewRecordBatch(schema, cols, rec.NumRows())
+			releaseAll(cols)
 			select {
 			case ch <- flight.StreamChunk{Data: out}:
 				rows += rec.NumRows()
@@ -232,17 +241,24 @@ func (s *DuckFlightSQLServer) DoGetTables(ctx context.Context, cmd flightsql.Get
 			span.SetAttributes(attribute.Int64(attrRows, rows))
 			span.End()
 		}()
+		defer recoverStream(ctx, ch, span)
 
 		for rdr.Next() {
 			rec := rdr.RecordBatch()
 			nrows := rec.NumRows()
 
-			catCol := rec.Column(0).(*array.String)
-			schCol := rec.Column(1).(*array.String)
-			nameCol := rec.Column(2).(*array.String)
-
-			// Bulk-fetch column metadata for all tables in this batch.
-			schemas, err := s.buildBatchTableSchemas(ctx, ac, catCol, schCol, nameCol)
+			// The column types are DuckDB's Arrow output for VARCHAR, which a
+			// client's own settings change (produce_arrow_string_view,
+			// arrow_large_buffer_size): take any string layout.
+			catCol, err1 := stringColumn(rec, 0)
+			schCol, err2 := stringColumn(rec, 1)
+			nameCol, err3 := stringColumn(rec, 2)
+			var schemas map[tableKey]*arrow.Schema
+			err := errors.Join(err1, err2, err3)
+			if err == nil {
+				// Bulk-fetch column metadata for all tables in this batch.
+				schemas, err = s.buildBatchTableSchemas(ctx, ac, catCol, schCol, nameCol)
+			}
 			if err != nil {
 				select {
 				case ch <- flight.StreamChunk{Err: status.Errorf(codes.Internal, "build schemas: %s", err)}:
@@ -264,14 +280,19 @@ func (s *DuckFlightSQLServer) DoGetTables(ctx context.Context, cmd flightsql.Get
 			schemaArr := binaryBldr.NewArray()
 			binaryBldr.Release()
 
-			cols := make([]arrow.Array, 5)
-			for i := range 4 {
-				cols[i] = rec.Column(i)
+			cols, err := conformColumns(s.Alloc, schema_ref.TablesWithIncludedSchema.Fields()[:4], rec)
+			if err != nil {
+				schemaArr.Release()
+				select {
+				case ch <- flight.StreamChunk{Err: status.Errorf(codes.Internal, "metadata: %s", err)}:
+				case <-ctx.Done():
+				}
+				return
 			}
-			cols[4] = schemaArr
+			cols = append(cols, schemaArr)
 
 			out := array.NewRecordBatch(schema_ref.TablesWithIncludedSchema, cols, nrows)
-			schemaArr.Release()
+			releaseAll(cols)
 
 			select {
 			case ch <- flight.StreamChunk{Data: out}:
@@ -301,7 +322,7 @@ type tableKey struct {
 // with a single query and returns a map of table → Arrow schema.
 func (s *DuckFlightSQLServer) buildBatchTableSchemas(
 	ctx context.Context, ac *engine.ArrowConn,
-	catCol, schCol, nameCol *array.String,
+	catCol, schCol, nameCol stringValues,
 ) (map[tableKey]*arrow.Schema, error) {
 	n := catCol.Len()
 	if n == 0 {
@@ -344,14 +365,23 @@ func (s *DuckFlightSQLServer) buildBatchTableSchemas(
 
 	for rdr.Next() {
 		rec := rdr.RecordBatch()
-		cats := rec.Column(0).(*array.String)
-		schs := rec.Column(1).(*array.String)
-		tbls := rec.Column(2).(*array.String)
-		colNames := rec.Column(3).(*array.String)
-		colTypes := rec.Column(4).(*array.String)
-		colPrec := rec.Column(5).(*array.Int32)
-		colScale := rec.Column(6).(*array.Int32)
-		timeZone := rec.Column(7).(*array.String)
+		var strs [8]stringValues
+		var errs []error
+		for _, i := range []int{0, 1, 2, 3, 4, 7} {
+			var err error
+			strs[i], err = stringColumn(rec, i)
+			errs = append(errs, err)
+		}
+		colPrec, ok5 := rec.Column(5).(*array.Int32)
+		colScale, ok6 := rec.Column(6).(*array.Int32)
+		if !ok5 || !ok6 {
+			errs = append(errs, fmt.Errorf("numeric precision/scale columns are %s/%s, want int32",
+				rec.Column(5).DataType(), rec.Column(6).DataType()))
+		}
+		if err := errors.Join(errs...); err != nil {
+			return nil, err
+		}
+		cats, schs, tbls, colNames, colTypes, timeZone := strs[0], strs[1], strs[2], strs[3], strs[4], strs[7]
 
 		for i := 0; i < int(rec.NumRows()); i++ {
 			key := tableKey{
@@ -531,4 +561,71 @@ const noFilter = "TRUE"
 // escapeSQLString escapes single quotes in SQL string literals.
 func escapeSQLString(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
+}
+
+// stringValues is what reading a VARCHAR column needs, whichever Arrow string
+// layout DuckDB produced it in.
+type stringValues interface {
+	Len() int
+	IsNull(i int) bool
+	Value(i int) string
+}
+
+// stringColumn returns column i of rec as strings. DuckDB writes VARCHAR as
+// string, large_string or string_view depending on settings a client may
+// change on its own connection; anything else is an error, never a panic.
+func stringColumn(rec arrow.RecordBatch, i int) (stringValues, error) {
+	switch c := rec.Column(i).(type) {
+	case *array.String:
+		return c, nil
+	case *array.LargeString:
+		return c, nil
+	case *array.StringView:
+		return c, nil
+	default:
+		return nil, fmt.Errorf("column %d is %s, want a string type", i, c.DataType())
+	}
+}
+
+// conformColumns returns the first len(fields) columns of rec in the types
+// fields declare, each a reference the caller releases. A string column in
+// another layout than the declared one is rebuilt as that type; any other
+// mismatch is an error. array.NewRecordBatch panics on a mismatch, and the
+// layout of DuckDB's VARCHAR output is the client's session setting.
+func conformColumns(mem memory.Allocator, fields []arrow.Field, rec arrow.RecordBatch) ([]arrow.Array, error) {
+	if int(rec.NumCols()) < len(fields) {
+		return nil, fmt.Errorf("result has %d columns, want %d", rec.NumCols(), len(fields))
+	}
+	cols := make([]arrow.Array, 0, len(fields))
+	for i, f := range fields {
+		col := rec.Column(i)
+		if arrow.TypeEqual(col.DataType(), f.Type) {
+			col.Retain()
+			cols = append(cols, col)
+			continue
+		}
+		strs, err := stringColumn(rec, i)
+		if err != nil || f.Type.ID() != arrow.STRING {
+			releaseAll(cols)
+			return nil, fmt.Errorf("column %q is %s, want %s", f.Name, col.DataType(), f.Type)
+		}
+		b := array.NewStringBuilder(mem)
+		b.Reserve(strs.Len())
+		for j := range strs.Len() {
+			if strs.IsNull(j) {
+				b.AppendNull()
+			} else {
+				b.Append(strs.Value(j))
+			}
+		}
+		cols = append(cols, b.NewArray())
+		b.Release()
+	}
+	return cols, nil
+}
+
+func releaseAll(cols []arrow.Array) {
+	for _, c := range cols {
+		c.Release()
+	}
 }

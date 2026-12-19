@@ -198,9 +198,9 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 				ENDPOINT %s,
 				REGION %s,
 				URL_STYLE %s,
-				USE_SSL false
+				USE_SSL %t
 			)`, quoteLiteral(cfg.S3AccessKey), quoteLiteral(cfg.S3SecretKey), quoteLiteral(cfg.S3Endpoint),
-			quoteLiteral(cfg.S3Region), quoteLiteral(urlStyle))})
+			quoteLiteral(cfg.S3Region), quoteLiteral(urlStyle), !cfg.S3DisableSSL)})
 	}
 
 	// ATTACH iceberg catalog

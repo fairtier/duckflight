@@ -8,6 +8,8 @@ import (
 	"runtime/debug"
 
 	"github.com/apache/arrow-go/v18/arrow/flight"
+	"github.com/fairtier/duckflight/internal/otelutil"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -49,5 +51,30 @@ func RecoveryMiddleware() flight.ServerMiddleware {
 			}()
 			return handler(srv, ss)
 		},
+	}
+}
+
+// recoverStream turns a panic in a goroutine that feeds a DoGet stream into an
+// Internal error on that stream. Defer it in the goroutine after every other
+// defer, so it runs first: before the channel is closed and before the
+// context it selects on is canceled.
+//
+// [RecoveryMiddleware] cannot do this: it guards the handler's goroutine, and
+// a panic in any other goroutine ends the process, with every session and
+// in-flight query on it.
+func recoverStream(ctx context.Context, ch chan<- flight.StreamChunk, span trace.Span) {
+	p := recover()
+	if p == nil {
+		return
+	}
+	slog.ErrorContext(ctx, "recovered panic in result stream",
+		slog.Any("panic", p),
+		slog.String("stack", string(debug.Stack())),
+	)
+	err := status.Error(codes.Internal, "internal server error")
+	otelutil.RecordError(span, err)
+	select {
+	case ch <- flight.StreamChunk{Err: err}:
+	case <-ctx.Done():
 	}
 }

@@ -38,6 +38,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
+	"github.com/apache/arrow-go/v18/arrow/util"
 	duckdb "github.com/duckdb/duckdb-go/v2"
 	"github.com/fairtier/duckflight/internal/engine"
 	"github.com/fairtier/duckflight/internal/otelutil"
@@ -150,12 +151,34 @@ func scalarToIFace(s scalar.Scalar) (any, error) {
 	}
 }
 
-// extractParams reads parameter rows from an Arrow record batch stream.
+// Limits on the parameter rows one DoPut may bind. The rows are converted to
+// Go values and kept with the prepared statement until it is closed or
+// reaped, so without a limit one client could grow the process until it is
+// killed, taking every other session with it. Bulk loading belongs to
+// ingestion (DoPutCommandStatementIngest), which streams.
+const (
+	maxParamRows  = 100_000
+	maxParamBytes = 16 << 20 // Arrow bytes received; the Go values take a few times more
+)
+
+var errTooManyParams = status.Errorf(codes.ResourceExhausted,
+	"too many parameter rows in one call (limit %d rows, %d MiB): send fewer rows per batch, or use bulk ingestion",
+	maxParamRows, maxParamBytes>>20)
+
+// extractParams reads parameter rows from an Arrow record batch stream,
+// up to [maxParamRows] rows and [maxParamBytes] bytes in all.
 func extractParams(rdr flight.MessageReader) ([][]any, error) {
-	var params [][]any
+	var (
+		params [][]any
+		size   int64
+	)
 	for rdr.Next() {
 		rec := rdr.RecordBatch()
 		nrows := int(rec.NumRows())
+		size += util.TotalRecordSize(rec)
+		if len(params)+nrows > maxParamRows || size > maxParamBytes {
+			return nil, errTooManyParams
+		}
 		ncols := int(rec.NumCols())
 		described := make([]string, ncols)
 		for c := range ncols {
@@ -561,6 +584,7 @@ func (s *DuckFlightSQLServer) DoGetPreparedStatement(
 			)
 			streamSpan.End()
 		}()
+		defer recoverStream(queryCtx, ch, streamSpan)
 
 		for metered.Next() {
 			rec := metered.RecordBatch()
