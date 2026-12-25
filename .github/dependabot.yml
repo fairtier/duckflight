@@ -3,22 +3,59 @@ version: 2
 # both halves, so the pin stays readable without going stale — and unlike a
 # `@vN` tag pin, a SHA pin makes every release visible, not just majors.
 # The default open-PR limit of 5 per ecosystem silently withholds the rest.
+#
+# Volume: per ecosystem, one weekly PR carries every minor and patch bump;
+# each major arrives as its own PR, because a major is the one that needs its
+# changelog read. The groups apply to version updates only, so a security
+# update still comes as its own PR the day the advisory lands. The cooldown
+# waits a week after a release (two for a major) before proposing it, so a
+# broken or compromised release has time to be yanked first; it does not delay
+# security updates either.
 updates:
   - package-ecosystem: gomod
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      # DuckDB is coupled outside this repo: the duckdb-extensions image is
+      # built per duckflight tag for the DuckDB inside this binary, and the dbt
+      # worker's DuckDB writes the tables this one reads. Its modules move
+      # together in a PR of their own, never inside the routine group, and
+      # that PR is a deliberate upgrade rather than a routine merge.
+      duckdb:
+        applies-to: version-updates
+        patterns: ["github.com/duckdb/*", "go.duckdb.org/*"]
+      go-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        exclude-patterns: ["github.com/duckdb/*", "go.duckdb.org/*"]
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # This ecosystem takes only default-days, no per-semver cooldown.
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
 
   - package-ecosystem: docker
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
-
+    # This ecosystem takes only default-days, no per-semver cooldown.
+    cooldown:
+      default-days: 7
+    groups:
+      docker-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
