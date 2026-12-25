@@ -101,6 +101,9 @@ func TestEnvParsersFallBackWhenUnset(t *testing.T) {
 // a rate that is not a finite number is refused rather than read as "no limit"
 // (a NaN rate never runs out).
 func TestRateLimitsFromEnv(t *testing.T) {
+	for _, k := range []string{"RATE_LIMIT_RPS", "RATE_LIMIT_BURST", "RATE_LIMIT_AUTH_FAILURE_RPS", "RATE_LIMIT_AUTH_FAILURE_BURST"} {
+		t.Setenv(k, "")
+	}
 	if l, err := rateLimitsFromEnv(); err != nil || l == nil {
 		t.Fatalf("defaults: %v, %v; want limits", l, err)
 	}

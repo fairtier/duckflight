@@ -68,7 +68,7 @@ internal/
   auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → none)
   auth/jwt.go                HS256 token mint/verify with sid (session id) claim
   auth/cookie.go             HMAC-signed session cookie mint/verify/parse (Flight arrow_flight_session_id)
-  ratelimit/                 auth.Throttle: per-principal limit after auth, failed-auth limit per peer address before it (bounded keyed buckets)
+  ratelimit/                 auth.Throttle: per-principal limit after auth, failed-login limit per user name before the password check (bounded keyed buckets)
   session/manager.go         Pins one DuckDB connection per Flight session, idle reaper
   session/metrics.go         Per-manager instruments (active gauge, created/evicted counters)
   server/
@@ -386,20 +386,22 @@ shedding a probe turns a load spike into a restart loop.
 signature checks were limited too; the 2026-12-19 audit found that it let a
 client with no credential spend the whole budget and lock out every user. Both
 limits now need what only auth knows. The per-principal limit
-(`RATE_LIMIT_RPS`/`BURST`) runs after a credential succeeded, keyed by user,
-OIDC subject or static-token digest (all static tokens share the subject
-`static`). The failed-auth limit (`RATE_LIMIT_AUTH_FAILURE_*`) is keyed by peer
-address (IPv6 by /64, never a forwarding header): a check takes a token before
-it runs and a success refunds it, so only failures spend it and an exhausted
-address is refused *before* its credential is checked — that is the
-brute-force throttle and the cap on signature checks. Behind a proxy all
-clients share one address, so a credential that succeeded in the last hour (and
-a token a Handshake issued with it) skips the failure check: a flood does not
-stop the users already working there. The buckets are hand-rolled, not
-`x/time/rate`, because `Reservation.Cancel` restores nothing once its time has
-passed, which is always the case after a check. Every table is capped at
-10,000 keys (`TestKeysBounded`). keyfunc already limits JWKS refreshes on an
-unknown `kid` to one per 5 minutes.
+(`RATE_LIMIT_RPS`/`BURST`) runs after a credential succeeded, keyed by user
+(`user:<name>`, Handshake and issued tokens alike), OIDC subject or static-token
+digest (all static tokens share the subject `static`). The failed-login limit
+(`RATE_LIMIT_AUTH_FAILURE_*`) covers Basic Handshakes only and is keyed by
+configured user name (unknown names share one key): a check takes a token
+before it runs and a success refunds it, so only wrong passwords spend it, and
+an exhausted name is refused *before* the password is checked. A user name and
+password that succeeded in the last hour skip it, so guessing does not lock the
+user out. **Never key a limit by peer address**: a workspace's DuckFlight sits
+behind Traefik, every external client has Traefik's address, and a per-address
+bucket was the global lockout again (the first version of this fix did that).
+Bearer tokens are not limited before the check because they can't be guessed;
+rejecting junk is cheap and keyfunc limits JWKS refreshes on an unknown `kid` to
+one per 5 minutes. The buckets are hand-rolled, not `x/time/rate`, because
+`Reservation.Cancel` restores nothing once its time has passed, which is always
+the case after a check. Tables are capped at 10,000 keys (`TestKeysBounded`).
 
 **Startup waits for other services** (`cmd/server/wait.go`). The engine needs
 the catalog and its token endpoint to start, and `OIDC_ISSUER` if set. The
@@ -536,8 +538,9 @@ All via environment variables. See README.md for the full table. Key ones:
 - `OIDC_ISSUER` needs `OIDC_AUDIENCE`; `S3_ENDPOINT` is TLS unless
   `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — per authenticated principal (default
-  100/s, burst 1000); `RATE_LIMIT_AUTH_FAILURE_RPS`, `_BURST` — failed auth
-  per peer address (default 1/s, burst 30). 0 turns one off (README "Rate limiting")
+  100/s, burst 1000); `RATE_LIMIT_AUTH_FAILURE_RPS`, `_BURST` — failed
+  password logins per user name (default 1/s, burst 30). 0 turns one off
+  (README "Rate limiting")
 - `LOG_LEVEL` — slog level (DEBUG, INFO, WARN, ERROR)
 - `RECONCILE_SQL_PATH` — operator-managed SQL file (typically a mounted
   Secret), executed instance-wide at startup and re-executed on content
@@ -563,7 +566,7 @@ All via environment variables. See README.md for the full table. Key ones:
 - **engine_test.go** — Engine init and pool tests
 - **middleware_test.go** — Auth token validation
 - **ratelimit/ratelimit_test.go** — bucket, refund, known-credential and bounds logic on a fake clock
-- **ratelimit/server_test.go** — both limits through the real auth middleware over gRPC (a second client address via 127.0.0.2)
+- **ratelimit/server_test.go** — both limits through the real auth middleware over gRPC (flood from one address, as behind a proxy)
 - **iceberg_integration_test.go** — Full Docker stack via testcontainers (
   `duckdb_arrow`)
 - **sqlalchemy_integration_test.go** — Spins up a Python container running

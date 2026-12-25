@@ -252,7 +252,7 @@ spec:
             {{- end }}
             {{- if not (kindIs "invalid" .Values.rateLimit.burst) }}
             - name: RATE_LIMIT_BURST
-              value: {{ .Values.rateLimit.burst | quote }}
+              value: {{ int .Values.rateLimit.burst | quote }}
             {{- end }}
             {{- if not (kindIs "invalid" .Values.rateLimit.authFailureRps) }}
             - name: RATE_LIMIT_AUTH_FAILURE_RPS
@@ -260,7 +260,7 @@ spec:
             {{- end }}
             {{- if not (kindIs "invalid" .Values.rateLimit.authFailureBurst) }}
             - name: RATE_LIMIT_AUTH_FAILURE_BURST
-              value: {{ .Values.rateLimit.authFailureBurst | quote }}
+              value: {{ int .Values.rateLimit.authFailureBurst | quote }}
             {{- end }}
             {{- if .Values.otel.endpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

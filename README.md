@@ -115,7 +115,7 @@ All configuration is via environment variables:
 | `AUTH_DISABLED`         | `false`         | `true`/`1` to run **without authentication**: every network peer runs any SQL. Without it the server refuses to start unless `AUTH_TOKENS`, `AUTH_USERS`, `AUTH_READONLY_TOKENS` or `OIDC_ISSUER` gives it a credential to check. Exclusive with all of them |
 | `RATE_LIMIT_RPS`        | `100`           | Requests per second **per authenticated principal**, checked after authentication (0 = off). See [Rate limiting](#rate-limiting) |
 | `RATE_LIMIT_BURST`      | `1000`          | Burst of the per-principal limit (0 = the RPS value)                                                                   |
-| `RATE_LIMIT_AUTH_FAILURE_RPS`   | `1`     | Failed authentication attempts per second **per client address**, checked before a credential is (0 = off)            |
+| `RATE_LIMIT_AUTH_FAILURE_RPS`   | `1`     | Failed password logins (Handshake) per second **per user name**, checked before the password is (0 = off)             |
 | `RATE_LIMIT_AUTH_FAILURE_BURST` | `30`    | Burst of the failed-authentication limit (0 = the RPS value)                                                           |
 | `TLS_CERT`              |                 | Path to TLS certificate file (PEM). Must be set together with `TLS_KEY`                                                |
 | `TLS_KEY`               |                 | Path to TLS private key file (PEM). Must be set together with `TLS_CERT`                                               |
@@ -224,36 +224,45 @@ multi-replica deployments so a cookie minted by one pod verifies on another.
 ### Rate limiting
 
 Two limits, both on by default, both answered with `ResourceExhausted`. There is
-no global limit: one bucket shared by everybody lets a client without any
-credential spend it and lock every real user out, and a BI tool's burst did the
-same to everyone else by accident.
+no global limit and no limit per client address. One bucket shared by everybody,
+in front of authentication, lets a client without any credential spend it and
+lock every real user out. A bucket per address is the same thing behind a
+reverse proxy (the chart's GRPCRoute through a gateway, a workspace's ingress),
+where every client has the proxy's address; and no forwarding header can be
+trusted without knowing the proxy.
 
 - **Per principal, after authentication** (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`,
   default 100 per second, burst 1000). A principal is a user of `AUTH_USERS`
-  (password and issued tokens together), an OIDC subject, or one static token.
-  The burst is sized for Excel or Power BI over ODBC, which send a metadata
-  call per table and three RPCs per query, hundreds within a second or two
-  of a refresh. With `AUTH_DISABLED` every request is one principal, so this
-  is a global limit there.
-- **Failed authentication, per client address** (`RATE_LIMIT_AUTH_FAILURE_RPS`,
-  `RATE_LIMIT_AUTH_FAILURE_BURST`, default 1 per second, burst 30). Every
-  credential check takes a token from its address's bucket before it runs, and
-  a good credential gives it back, so only failures (a missing header
-  included) spend it. Once an address is out, its requests are refused before
-  their credential is checked, which is what throttles guessing a password or
-  token, and also caps the signature checks a flood of forged OIDC tokens
-  costs. An IPv6 address counts by its /64.
+  (Handshake logins and the tokens they issue together), an OIDC subject, or one
+  static token. The burst is sized for Excel or Power BI over ODBC, which send a
+  metadata call per table and three RPCs per query, hundreds within a second or
+  two of a refresh. All the clients that share one credential share its
+  budget: give a service that fans many users out over one token a rate to
+  match, or 0. With `AUTH_DISABLED` every request is one principal, so this is
+  a global limit there.
+- **Failed password logins, per user name** (`RATE_LIMIT_AUTH_FAILURE_RPS`,
+  `RATE_LIMIT_AUTH_FAILURE_BURST`, default 1 per second, burst 30). A Handshake
+  with `Basic` credentials takes a token from its user name's bucket before the
+  password is checked and gives it back when the password is right, so only
+  wrong passwords spend it. Once a user name is out, its logins are refused
+  unchecked: that is the brute-force throttle, from any number of addresses. A
+  user name and password that logged in within the last hour skip the check, so
+  someone guessing a user's password does not lock that user out; a password
+  the server has not seen succeed since it started waits for the user name to
+  recover. Names that are not in `AUTH_USERS` share one bucket, which keeps the
+  table bounded; once a guesser has spent it, a login with an unknown name
+  answers `ResourceExhausted` where a known name with budget left answers
+  `Unauthenticated`, which tells user names apart.
 
-The address is the TCP peer. No forwarding header is trusted, since any
-client can write one, so behind a proxy (the chart's GRPCRoute through a
-gateway) every client shares the proxy's address and one failure budget. That
-is why a credential that authenticated within the last hour, and a token
-issued by a Handshake with one, skip the failure check: a flood of bad
-credentials does not stop users already working from the same address. A
-credential the server has not seen succeed does wait for the address to
-recover, a new OIDC token after a refresh included. Each table (principals,
-addresses, known credentials) holds at most 10,000 entries; idle ones are
-dropped, and addresses that do not fit share one bucket.
+Bearer tokens are not limited before they are checked. They can't be guessed
+(static tokens are compared whole, JWTs are signed with `AUTH_JWT_SECRET` or the
+IdP's key), so refusing them unchecked would throttle no brute force and only
+let a flood of junk refuse real users. Rejecting junk costs a header parse, a
+hash and at most one signature check, and keyfunc refreshes the JWKS for an
+unknown key id at most once in 5 minutes. `AUTH_TOKENS` values must therefore
+be long random strings. The principal and known-password tables hold at most
+10,000 entries; idle principals are dropped, and principals that do not fit
+share one bucket.
 
 Health RPCs are exempt from both limits, as from authentication: shedding a
 probe turns a load spike into a restart loop. `flightsql_ratelimit_rejected_total`

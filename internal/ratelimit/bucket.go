@@ -61,8 +61,8 @@ func (k *keyed) refill(b *bucket, now time.Time) {
 // long enough to refill is indistinguishable from a new one, so forgetting it
 // changes nothing — at most once a second. If that does not make room, the
 // new key shares the overflow bucket: memory stays bounded however many
-// addresses a client sends from, at the price of one shared budget for the
-// keys that did not fit.
+// principals appear, at the price of one shared budget for the keys that did
+// not fit.
 func (k *keyed) get(key string, now time.Time) *bucket {
 	if b, ok := k.buckets[key]; ok {
 		return b
@@ -113,8 +113,8 @@ func (k *keyed) size() int {
 	return len(k.buckets)
 }
 
-// knownSet remembers digests of credentials that authenticated recently, in
-// bounded memory.
+// knownSet remembers digests of user name and password pairs that logged in
+// recently, in bounded memory.
 type knownSet struct {
 	ttl time.Duration
 	max int
@@ -135,8 +135,9 @@ func (s *knownSet) has(d [32]byte, now time.Time) bool {
 }
 
 // add records d. When full, expired entries go first and then an arbitrary
-// one: a forgotten credential only loses its exemption, and only while its
-// address is over the failure limit.
+// one: a forgotten password only loses its exemption, and only while its
+// user name is over the failure limit. Entries are added on a successful
+// login only, so there is at most one per configured user and password.
 func (s *knownSet) add(d [32]byte, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

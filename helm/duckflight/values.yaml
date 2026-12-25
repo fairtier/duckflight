@@ -151,10 +151,9 @@ rateLimit:
   # Server default 100 rps, burst 1000: a BI tool's refresh burst passes.
   rps: ~
   burst: ~
-  # Failed authentication, per client address, checked before a credential is
-  # (RATE_LIMIT_AUTH_FAILURE_RPS/BURST). Server default 1 per second, burst 30.
-  # Behind a proxy every client shares the proxy's address; credentials that
-  # authenticated within the last hour are exempt.
+  # Failed password logins (Handshake), per user name, checked before the
+  # password is (RATE_LIMIT_AUTH_FAILURE_RPS/BURST). Server default 1 per
+  # second, burst 30. A password that logged in within the last hour is exempt.
   authFailureRps: ~
   authFailureBurst: ~
 

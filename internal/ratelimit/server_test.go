@@ -5,7 +5,6 @@ package ratelimit_test
 import (
 	"context"
 	"fmt"
-	"net"
 	"testing"
 	"time"
 
@@ -29,8 +28,8 @@ const (
 )
 
 // startServer runs a server with the real auth middleware and the given
-// limits, listening on 127.0.0.1.
-func startServer(t *testing.T, cfg ratelimit.Config) string {
+// limits, and returns a client of it.
+func startServer(t *testing.T, cfg ratelimit.Config, disabled bool) *flightsql.Client {
 	t.Helper()
 	srv, err := server.New(&config.Config{
 		MemoryLimit:  "256MB",
@@ -41,9 +40,12 @@ func startServer(t *testing.T, cfg ratelimit.Config) string {
 	require.NoError(t, err)
 	authCfg := auth.Config{
 		StaticTokens: []string{goodToken, "other-token", "unused-token"},
-		Users:        map[string]string{"alice": "secret123"},
+		Users:        map[string]string{"alice": "secret123", "bob": "hunter22"},
 		JWTSecret:    []byte(jwtSecret),
 		JWTTTL:       time.Hour,
+	}
+	if disabled {
+		authCfg = auth.Config{Disabled: true}
 	}
 	if l := ratelimit.New(cfg); l != nil {
 		authCfg.Throttle = l
@@ -58,21 +60,8 @@ func startServer(t *testing.T, cfg ratelimit.Config) string {
 		fs.Shutdown()
 		_ = srv.Close()
 	})
-	return fs.Addr().String()
-}
-
-// client dials addr from the local address from (127.0.0.0/8 is all
-// loopback on Linux, so each is a distinct client address to the server).
-func client(t *testing.T, addr, from string) *flightsql.Client {
-	t.Helper()
-	dialer := func(ctx context.Context, target string) (net.Conn, error) {
-		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
-		return d.DialContext(ctx, "tcp", target)
-	}
-	cl, err := flightsql.NewClient(addr, nil, nil,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(dialer),
-	)
+	cl, err := flightsql.NewClient(fs.Addr().String(), nil, nil,
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cl.Close() })
 	return cl
@@ -88,119 +77,123 @@ func call(cl *flightsql.Client, authz string) error {
 	return err
 }
 
-func requireLoopbackAlias(t *testing.T) {
-	t.Helper()
-	var lc net.ListenConfig
-	l, err := lc.Listen(context.Background(), "tcp", "127.0.0.2:0")
+// login runs a Basic Handshake and returns the issued authorization header.
+func login(cl *flightsql.Client, user, password string) (string, error) {
+	ctx, err := cl.Client.AuthenticateBasicToken(context.Background(), user, password)
 	if err != nil {
-		t.Skipf("127.0.0.2 is not usable here: %v", err)
+		return "", err
 	}
-	_ = l.Close()
+	md, _ := metadata.FromOutgoingContext(ctx)
+	if v := md.Get("authorization"); len(v) > 0 {
+		return v[0], nil
+	}
+	return "", nil
+}
+
+var defaults = ratelimit.Config{
+	PrincipalRPS: ratelimit.DefaultPrincipalRPS, PrincipalBurst: ratelimit.DefaultPrincipalBurst,
+	AuthFailureRPS: ratelimit.DefaultAuthFailureRPS, AuthFailureBurst: ratelimit.DefaultAuthFailureBurst,
 }
 
 // TestUnauthenticatedFloodDoesNotBlockAuthenticatedUsers is the finding of
 // the 2026-12-19 audit: one global bucket in front of authentication let a
-// client without any credential spend it and lock every user out. Now a
-// flood spends only its own address's failure budget. A user from another
-// address is unaffected; a user already authenticated from the flooding
-// address (all clients behind one proxy share one) keeps working too.
+// client without any credential spend it and lock every user out. All
+// clients here share one address, as every client behind a reverse proxy
+// does. After a flood of requests without a header, with junk tokens, and
+// with wrong passwords for names that do not exist, every user still gets
+// in, a credential the server has never seen before included.
 func TestUnauthenticatedFloodDoesNotBlockAuthenticatedUsers(t *testing.T) {
-	requireLoopbackAlias(t)
-	addr := startServer(t, ratelimit.Config{
-		PrincipalRPS: 1000, PrincipalBurst: 1000,
-		AuthFailureRPS: 0.001, AuthFailureBurst: 5,
-	})
-	attacker := client(t, addr, "127.0.0.1")
-	sameAddrUser := client(t, addr, "127.0.0.1")
-	otherAddrUser := client(t, addr, "127.0.0.2")
-
-	require.NoError(t, call(sameAddrUser, "Bearer "+goodToken))
-
-	exhausted := 0
-	for i := range 200 {
+	cl := startServer(t, defaults, false)
+	for i := range 300 {
 		var err error
-		if i%2 == 0 {
-			err = call(attacker, "")
-		} else {
-			err = call(attacker, fmt.Sprintf("Bearer guess-%d", i))
+		switch i % 3 {
+		case 0:
+			err = call(cl, "")
+		case 1:
+			err = call(cl, fmt.Sprintf("Bearer guess-%d", i))
+		default:
+			_, err = login(cl, fmt.Sprintf("nobody-%d", i), "x")
 		}
 		require.Error(t, err)
-		if status.Code(err) == codes.ResourceExhausted {
-			exhausted++
-		} else {
+		if i%3 != 2 {
 			require.Equal(t, codes.Unauthenticated, status.Code(err), "%v", err)
 		}
 	}
-	require.Equal(t, 195, exhausted, "all but the burst of 5 refused unchecked")
-
-	for range 20 {
-		require.NoError(t, call(otherAddrUser, "Bearer other-token"), "user at another address")
-		require.NoError(t, call(sameAddrUser, "Bearer "+goodToken), "known user at the flooding address")
+	for _, tok := range []string{goodToken, "other-token", "unused-token"} {
+		require.NoError(t, call(cl, "Bearer "+tok), "static token %s", tok)
 	}
-	// A credential the server has not seen succeed is refused unchecked from
-	// the throttled address: otherwise the throttle would not stop guessing.
-	err := call(attacker, "Bearer unused-token")
-	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	for user, pw := range map[string]string{"alice": "secret123", "bob": "hunter22"} {
+		authz, err := login(cl, user, pw)
+		require.NoError(t, err, "first login of %s", user)
+		require.NoError(t, call(cl, authz), "issued token of %s", user)
+	}
 }
 
-// TestFailedAuthLimit: past the burst, failed attempts from one address are
-// refused before their credential is checked, Handshake included, so a
-// correct password guessed then is refused too.
+// TestFailedAuthLimit: past the burst, wrong passwords for one user are
+// refused before they are checked, so a correct one guessed then is refused
+// too. Other users, and bearer tokens, are unaffected.
 func TestFailedAuthLimit(t *testing.T) {
-	addr := startServer(t, ratelimit.Config{AuthFailureRPS: 0.001, AuthFailureBurst: 3})
-	cl := client(t, addr, "127.0.0.1")
-	ctx := context.Background()
-
+	cl := startServer(t, ratelimit.Config{AuthFailureRPS: 0.001, AuthFailureBurst: 3}, false)
 	for i := range 3 {
-		_, err := cl.Client.AuthenticateBasicToken(ctx, "alice", fmt.Sprintf("wrong-%d", i))
+		_, err := login(cl, "alice", fmt.Sprintf("wrong-%d", i))
 		require.Equal(t, codes.Unauthenticated, status.Code(err), "attempt %d: %v", i, err)
 	}
-	_, err := cl.Client.AuthenticateBasicToken(ctx, "alice", "secret123")
+	_, err := login(cl, "alice", "secret123")
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "correct password past the limit: %v", err)
-	require.Equal(t, codes.ResourceExhausted, status.Code(call(cl, "Bearer "+goodToken)),
-		"a static token not yet seen is refused unchecked as well")
+	_, err = login(cl, "bob", "hunter22")
+	require.NoError(t, err, "another user")
+	require.NoError(t, call(cl, "Bearer "+goodToken), "a bearer token")
 }
 
-// TestHandshakeTokenWorksDuringFlood: logging in with a known password
-// during a flood yields a token that is usable at once.
-func TestHandshakeTokenWorksDuringFlood(t *testing.T) {
-	addr := startServer(t, ratelimit.Config{AuthFailureRPS: 0.001, AuthFailureBurst: 3})
-	cl := client(t, addr, "127.0.0.1")
-	ctx := context.Background()
-
-	_, err := cl.Client.AuthenticateBasicToken(ctx, "alice", "secret123")
+// TestKnownPasswordWorksWhileGuessed: alice, who logged in before, logs in
+// again while someone guesses her password, and her new token works.
+func TestKnownPasswordWorksWhileGuessed(t *testing.T) {
+	cl := startServer(t, ratelimit.Config{AuthFailureRPS: 0.001, AuthFailureBurst: 3}, false)
+	_, err := login(cl, "alice", "secret123")
 	require.NoError(t, err)
-	for range 10 {
-		_ = call(cl, "Bearer bogus")
+	for i := range 10 {
+		_, _ = login(cl, "alice", fmt.Sprintf("wrong-%d", i))
 	}
-	ctx, err = cl.Client.AuthenticateBasicToken(ctx, "alice", "secret123")
-	require.NoError(t, err, "known password refused during the flood")
-	md, _ := metadata.FromOutgoingContext(ctx)
-	require.NotEmpty(t, md.Get("authorization"))
-	require.NoError(t, call(cl, md.Get("authorization")[0]), "freshly issued token refused")
+	authz, err := login(cl, "alice", "secret123")
+	require.NoError(t, err, "known password refused while guessed")
+	require.NoError(t, call(cl, authz))
 }
 
 // TestPrincipalLimit: an authenticated principal past its burst gets
-// ResourceExhausted, and another principal does not.
+// ResourceExhausted, and another principal does not. A user's password and
+// the tokens issued for it are one principal; two static tokens are two.
 func TestPrincipalLimit(t *testing.T) {
-	addr := startServer(t, ratelimit.Config{PrincipalRPS: 0.001, PrincipalBurst: 10})
-	cl := client(t, addr, "127.0.0.1")
+	cl := startServer(t, ratelimit.Config{PrincipalRPS: 0.001, PrincipalBurst: 10}, false)
 	for i := range 10 {
 		require.NoError(t, call(cl, "Bearer "+goodToken), "request %d", i)
 	}
 	err := call(cl, "Bearer "+goodToken)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
 	require.NoError(t, call(cl, "Bearer other-token"), "two static tokens are two principals")
+
+	authz, err := login(cl, "alice", "secret123") // 1
+	require.NoError(t, err)
+	for i := range 9 {
+		require.NoError(t, call(cl, authz), "alice request %d", i)
+	}
+	_, err = login(cl, "alice", "secret123")
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "login shares the token's bucket: %v", err)
+	require.Equal(t, codes.ResourceExhausted, status.Code(call(cl, authz)))
+}
+
+// TestAnonymousLimit: with AUTH_DISABLED every request is one principal.
+func TestAnonymousLimit(t *testing.T) {
+	cl := startServer(t, ratelimit.Config{PrincipalRPS: 0.001, PrincipalBurst: 5}, true)
+	for i := range 5 {
+		require.NoError(t, call(cl, ""), "request %d", i)
+	}
+	require.Equal(t, codes.ResourceExhausted, status.Code(call(cl, "")))
 }
 
 // TestBIBurstPassesDefaults: the default limits let a BI tool's refresh
 // burst through.
 func TestBIBurstPassesDefaults(t *testing.T) {
-	addr := startServer(t, ratelimit.Config{
-		PrincipalRPS: ratelimit.DefaultPrincipalRPS, PrincipalBurst: ratelimit.DefaultPrincipalBurst,
-		AuthFailureRPS: ratelimit.DefaultAuthFailureRPS, AuthFailureBurst: ratelimit.DefaultAuthFailureBurst,
-	})
-	cl := client(t, addr, "127.0.0.1")
+	cl := startServer(t, defaults, false)
 	for i := range 800 {
 		require.NoError(t, call(cl, "Bearer "+goodToken), "request %d", i)
 	}
@@ -209,10 +202,11 @@ func TestBIBurstPassesDefaults(t *testing.T) {
 // TestNoLimits: with both limits off nothing is refused.
 func TestNoLimits(t *testing.T) {
 	require.Nil(t, ratelimit.New(ratelimit.Config{}))
-	addr := startServer(t, ratelimit.Config{})
-	cl := client(t, addr, "127.0.0.1")
-	for range 50 {
-		require.Equal(t, codes.Unauthenticated, status.Code(call(cl, "Bearer bad")))
+	cl := startServer(t, ratelimit.Config{}, false)
+	for i := range 50 {
+		_, err := login(cl, "alice", fmt.Sprintf("wrong-%d", i))
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
 	}
-	require.NoError(t, call(cl, "Bearer "+goodToken))
+	_, err := login(cl, "alice", "secret123")
+	require.NoError(t, err)
 }

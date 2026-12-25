@@ -3,12 +3,10 @@ package ratelimit
 import (
 	"context"
 	"fmt"
-	"net"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -20,14 +18,6 @@ func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func newClock() *fakeClock { return &fakeClock{t: time.Unix(1_700_000_000, 0)} }
 
-func from(ip string) context.Context {
-	return fromAddr(&net.TCPAddr{IP: net.ParseIP(ip), Port: 40000})
-}
-
-func fromAddr(a net.Addr) context.Context {
-	return peer.NewContext(context.Background(), &peer.Peer{Addr: a})
-}
-
 func isExhausted(err error) bool { return status.Code(err) == codes.ResourceExhausted }
 
 func newLimits(cfg Config, c *fakeClock) *Limits {
@@ -36,27 +26,29 @@ func newLimits(cfg Config, c *fakeClock) *Limits {
 	return l
 }
 
-// fail runs one refused credential check from ctx and reports whether it was
+// fail runs one wrong password for user and reports whether it was
 // admitted to the check at all.
-func fail(t *testing.T, l *Limits, ctx context.Context, cred string) bool {
+func fail(t *testing.T, l *Limits, user, password string) bool {
 	t.Helper()
-	a, err := l.Admit(ctx, cred)
+	a, err := l.AdmitPassword(context.Background(), "user:"+user, user, password)
 	if err != nil {
 		if !isExhausted(err) {
-			t.Fatalf("Admit: %v", err)
+			t.Fatalf("AdmitPassword: %v", err)
 		}
 		return false
 	}
-	a.Fail(ctx)
+	a.Fail(context.Background())
 	return true
 }
 
-func succeed(l *Limits, ctx context.Context, cred, principal string) error {
-	a, err := l.Admit(ctx, cred)
+// login runs one password login for alice.
+func login(l *Limits, password string) error {
+	a, err := l.AdmitPassword(context.Background(), "user:alice", "alice", password)
 	if err != nil {
 		return err
 	}
-	return a.Succeed(ctx, principal)
+	a.Succeed(context.Background())
+	return nil
 }
 
 func TestNewBothOffIsNil(t *testing.T) {
@@ -65,111 +57,94 @@ func TestNewBothOffIsNil(t *testing.T) {
 	}
 	// A nil *Limits limits nothing.
 	var l *Limits
-	if err := succeed(l, from("192.0.2.1"), "Bearer x", "p"); err != nil {
+	if err := login(l, "pw"); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.AdmitAnonymous(context.Background()); err != nil {
+	if err := l.Allow(context.Background(), "p"); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// TestAuthFailureLimit: an address that keeps failing is refused before its
-// credential is checked, once its burst is spent, and recovers at the rate.
+// TestAuthFailureLimit: a user name that keeps failing is refused before its
+// password is checked, once its burst is spent, and recovers at the rate.
 func TestAuthFailureLimit(t *testing.T) {
 	c := newClock()
 	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 5}, c)
-	ctx := from("192.0.2.1")
 	for i := range 5 {
-		if !fail(t, l, ctx, fmt.Sprintf("Bearer guess-%d", i)) {
+		if !fail(t, l, "alice", fmt.Sprintf("guess-%d", i)) {
 			t.Fatalf("attempt %d refused within the burst", i)
 		}
 	}
-	if fail(t, l, ctx, "Bearer guess-5") {
+	if fail(t, l, "alice", "guess-5") {
 		t.Fatal("attempt past the burst was admitted")
 	}
 	// A correct guess now is refused unchecked too: that is the throttle.
-	if err := succeed(l, ctx, "Bearer right", "p"); !isExhausted(err) {
-		t.Fatalf("unknown credential from a throttled address: %v, want ResourceExhausted", err)
+	if err := login(l, "right"); !isExhausted(err) {
+		t.Fatalf("unknown password for a throttled user: %v, want ResourceExhausted", err)
 	}
-	// Another address is unaffected.
-	if !fail(t, l, from("192.0.2.2"), "Bearer guess") {
-		t.Fatal("other address refused")
+	// Another user is unaffected.
+	if !fail(t, l, "bob", "guess") {
+		t.Fatal("other user refused")
 	}
 	c.advance(time.Second)
-	if !fail(t, l, ctx, "Bearer guess-6") {
+	if !fail(t, l, "alice", "guess-6") {
 		t.Fatal("no recovery after a second")
 	}
-	if fail(t, l, ctx, "Bearer guess-7") {
+	if fail(t, l, "alice", "guess-7") {
 		t.Fatal("recovered more than the rate")
 	}
 }
 
-// TestSuccessCostsNoFailureBudget: good credentials give their token back, so
-// any number of them never spends the address's failure budget.
+// TestSuccessCostsNoFailureBudget: a right password gives its token back.
 func TestSuccessCostsNoFailureBudget(t *testing.T) {
 	c := newClock()
 	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 2}, c)
-	ctx := from("192.0.2.1")
 	for i := range 100 {
-		if err := succeed(l, ctx, fmt.Sprintf("Bearer user-%d", i), "p"); err != nil {
-			t.Fatalf("success %d: %v", i, err)
+		c.advance(2 * knownTTL) // never known: every login is charged
+		if err := login(l, "pw"); err != nil {
+			t.Fatalf("login %d: %v", i, err)
 		}
 	}
-	if !fail(t, l, ctx, "Bearer bad-1") || !fail(t, l, ctx, "Bearer bad-2") {
+	if !fail(t, l, "alice", "bad-1") || !fail(t, l, "alice", "bad-2") {
 		t.Fatal("failure budget spent by successes")
 	}
 }
 
-// TestFloodDoesNotLockOutKnownCredential: a flood of bad credentials from the
-// address an authenticated user shares (every client behind one proxy) leaves
-// that user working.
-func TestFloodDoesNotLockOutKnownCredential(t *testing.T) {
+// TestGuessingDoesNotLockOutTheUser: someone guessing alice's password does
+// not stop alice, who logged in before, from logging in again.
+func TestGuessingDoesNotLockOutTheUser(t *testing.T) {
 	c := newClock()
-	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 5, PrincipalRPS: 100, PrincipalBurst: 100}, c)
-	proxy := from("10.0.0.1")
-	if err := succeed(l, proxy, "Bearer good", "user:alice"); err != nil {
+	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 5}, c)
+	if err := login(l, "pw"); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 1000 {
-		fail(t, l, proxy, fmt.Sprintf("Bearer bad-%d", i))
+		fail(t, l, "alice", fmt.Sprintf("bad-%d", i))
 	}
 	for i := range 50 {
-		if err := succeed(l, proxy, "Bearer good", "user:alice"); err != nil {
-			t.Fatalf("known credential refused during the flood (%d): %v", i, err)
+		if err := login(l, "pw"); err != nil {
+			t.Fatalf("known password refused during the guessing (%d): %v", i, err)
 		}
 	}
 	// It stays known for knownTTL after its last success, not its first.
 	c.advance(knownTTL - time.Minute)
-	if err := succeed(l, proxy, "Bearer good", "user:alice"); err != nil {
+	if err := login(l, "pw"); err != nil {
 		t.Fatal(err)
 	}
 	c.advance(knownTTL - time.Minute)
 	for i := range 1000 {
-		fail(t, l, proxy, fmt.Sprintf("Bearer bad-again-%d", i))
+		fail(t, l, "alice", fmt.Sprintf("bad-again-%d", i))
 	}
-	if err := succeed(l, proxy, "Bearer good", "user:alice"); err != nil {
-		t.Fatalf("known credential refused after a refresh: %v", err)
+	if err := login(l, "pw"); err != nil {
+		t.Fatalf("known password refused after a refresh: %v", err)
 	}
-}
-
-// TestHandshakeTokenIsKnown: the bearer token a handshake issued is exempt as
-// its password is, so a user who logs in during a flood can use the token.
-func TestHandshakeTokenIsKnown(t *testing.T) {
-	c := newClock()
-	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 1}, c)
-	ctx := from("10.0.0.1")
-	a, err := l.Admit(ctx, "Basic cred")
-	if err != nil {
-		t.Fatal(err)
+	// Expired, it waits for the user name to recover like any guess.
+	c.advance(knownTTL)
+	for i := range 1000 {
+		fail(t, l, "alice", fmt.Sprintf("bad-late-%d", i))
 	}
-	if err := a.Succeed(ctx, "user:alice", "Bearer issued"); err != nil {
-		t.Fatal(err)
-	}
-	for range 10 {
-		fail(t, l, ctx, "Bearer bad")
-	}
-	if err := succeed(l, ctx, "Bearer issued", "user:alice"); err != nil {
-		t.Fatalf("issued token refused: %v", err)
+	if err := login(l, "pw"); !isExhausted(err) {
+		t.Fatalf("expired password: %v, want ResourceExhausted", err)
 	}
 }
 
@@ -177,57 +152,21 @@ func TestHandshakeTokenIsKnown(t *testing.T) {
 func TestPrincipalLimit(t *testing.T) {
 	c := newClock()
 	l := newLimits(Config{PrincipalRPS: 10, PrincipalBurst: 20}, c)
-	ctx := from("192.0.2.1")
+	ctx := context.Background()
 	for i := range 20 {
-		if err := succeed(l, ctx, "Bearer a", "user:alice"); err != nil {
+		if err := l.Allow(ctx, "user:alice"); err != nil {
 			t.Fatalf("request %d within the burst: %v", i, err)
 		}
 	}
-	if err := succeed(l, ctx, "Bearer a", "user:alice"); !isExhausted(err) {
+	if err := l.Allow(ctx, "user:alice"); !isExhausted(err) {
 		t.Fatalf("past the burst: %v, want ResourceExhausted", err)
 	}
-	if err := succeed(l, ctx, "Bearer b", "user:bob"); err != nil {
+	if err := l.Allow(ctx, "user:bob"); err != nil {
 		t.Fatalf("another principal refused: %v", err)
 	}
 	c.advance(100 * time.Millisecond)
-	if err := succeed(l, ctx, "Bearer a", "user:alice"); err != nil {
+	if err := l.Allow(ctx, "user:alice"); err != nil {
 		t.Fatalf("no refill: %v", err)
-	}
-}
-
-func TestAnonymousIsOnePrincipal(t *testing.T) {
-	c := newClock()
-	l := newLimits(Config{PrincipalRPS: 1, PrincipalBurst: 2}, c)
-	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
-		if err := l.AdmitAnonymous(from(ip)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := l.AdmitAnonymous(from("192.0.2.3")); !isExhausted(err) {
-		t.Fatalf("anonymous past the burst: %v, want ResourceExhausted", err)
-	}
-}
-
-func TestPeerKey(t *testing.T) {
-	for _, tc := range []struct {
-		addr net.Addr
-		want string
-	}{
-		{&net.TCPAddr{IP: net.ParseIP("192.0.2.7"), Port: 1}, "192.0.2.7"},
-		{&net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.7"), Port: 1}, "192.0.2.7"},
-		{&net.TCPAddr{IP: net.ParseIP("2001:db8:1:2:3:4:5:6"), Port: 1}, "2001:db8:1:2::/64"},
-		{&net.UnixAddr{Name: "/run/x.sock", Net: "unix"}, "/run/x.sock"},
-	} {
-		if got := peerKey(fromAddr(tc.addr)); got != tc.want {
-			t.Errorf("peerKey(%v) = %q, want %q", tc.addr, got, tc.want)
-		}
-	}
-	// One IPv6 /64 is one address: rotating within it gains nothing.
-	c := newClock()
-	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 1}, c)
-	fail(t, l, from("2001:db8::1"), "Bearer x")
-	if fail(t, l, from("2001:db8::2"), "Bearer y") {
-		t.Fatal("second address of the same /64 had its own budget")
 	}
 }
 
