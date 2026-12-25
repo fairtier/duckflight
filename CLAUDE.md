@@ -18,7 +18,7 @@ go build -tags="duckdb_arrow duckdb_use_static_lib" -o duckflight ./cmd/server
 
 # Unit + protocol tests: every package but ./test/ (CI's Test job)
 go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 \
-  $(go list -tags="duckdb_arrow duckdb_use_static_lib" ./... | grep -v '^github.com/fairtier/duckflight/test')
+  $(go list -tags="duckdb_arrow duckdb_use_static_lib" ./... | grep -Ev '^github.com/fairtier/duckflight/test(/|$)')
 
 # Integration tests: Iceberg lake in testcontainers (requires Docker)
 go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 -timeout=10m ./test/...

@@ -135,13 +135,14 @@ func TestRateLimitsFromEnv(t *testing.T) {
 // TestWarnWeakStaticTokens: one WARN per weak token, naming the variable and
 // the position, and never the token itself.
 func TestWarnWeakStaticTokens(t *testing.T) {
+	// Swaps the global logger: do not make this test parallel.
 	var buf bytes.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	weak := "weak-secret-value"
-	strong := "0123456789abcdef0123456789abcdef"
+	strong := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	warnWeakStaticTokens("AUTH_TOKENS", []string{strong, weak})
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")

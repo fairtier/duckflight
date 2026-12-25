@@ -7,8 +7,9 @@ import "math"
 // (README "Rate limiting"): guessing is held off by the token's size alone,
 // so it must be out of reach of an online attacker with unlimited time.
 // 128 bits is the usual security level for a secret that never expires
-// (`openssl rand -hex 16`, a 22-character base64 string); a 32-character
-// random hex string meets it exactly.
+// (`openssl rand -hex 16`); a 32-character random hex string meets it
+// exactly. A random 22-character base64 string usually passes, but one
+// without a digit or symbol (about 1 in 100) does not: use 24 or more.
 const MinStaticTokenBits = 128
 
 // EstimatedBits estimates the entropy of token as length × log2(alphabet).
@@ -43,10 +44,9 @@ func EstimatedBits(token string) float64 {
 		return 0
 	}
 	alphabet := 0
-	switch {
-	case !nonHex && (lower || upper):
+	if !nonHex && (lower || upper) {
 		alphabet = 16
-	default:
+	} else {
 		for _, c := range []struct {
 			present bool
 			size    int

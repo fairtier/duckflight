@@ -53,7 +53,7 @@ jobs:
       - name: Run tests
         run: |
           T="duckdb_arrow duckdb_use_static_lib"
-          pkgs="$(go list -tags="$T" ./... | grep -v '^github.com/fairtier/duckflight/test')"
+          pkgs="$(go list -tags="$T" ./... | grep -Ev '^github.com/fairtier/duckflight/test(/|$)')"
           go test -tags="$T" -race -count=1 $pkgs
 
   integration:

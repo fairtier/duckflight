@@ -197,7 +197,7 @@ among its non-empty entries (`"variable":"AUTH_TOKENS","position":2,"of":3`),
 never the token. It still starts: rotate the token. The estimate is
 length × log2(alphabet), with an alphabet of 16 for a token of hex digits only
 and otherwise the character classes present (lower case 26, upper case 26,
-digits 10, anything else 33). So 32 hex characters or 22 of base64 pass, and
+digits 10, anything else 33). So 32 hex characters or 24 of base64 pass, and
 `my_token` or `Password123!` warn. It is what a random string of that shape
 would hold, so no warning does not prove a token random: a long word passes.
 

@@ -528,7 +528,7 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 // token keeps booting, and the operator learns to rotate it.
 func warnWeakStaticTokens(name string, tokens []string) {
 	for _, pos := range auth.WeakStaticTokens(tokens) {
-		slog.Warn("static token is weak: bearer tokens are not throttled, so a short one can be guessed; "+
+		slog.Warn("static token is weak: bearer tokens are not throttled, so a short one may be guessable; "+
 			"replace it with a long random string (openssl rand -hex 32)",
 			slog.String("variable", name), slog.Int("position", pos), slog.Int("of", len(tokens)),
 			slog.Int("min_bits", auth.MinStaticTokenBits))
