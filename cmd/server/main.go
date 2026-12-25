@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -214,6 +215,14 @@ func run() error {
 		ReadOnlyStaticTokens: roTokens,
 		ReadOnlyUsers:        roUsers,
 	}
+	limits, err := rateLimitsFromEnv()
+	if err != nil {
+		slog.Error("invalid configuration", slog.String("error", err.Error()))
+		return err
+	}
+	if limits != nil {
+		authCfg.Throttle = limits
+	}
 	if iss := os.Getenv("OIDC_ISSUER"); iss != "" {
 		v, err := auth.NewOIDCVerifier(ctx, iss, os.Getenv("OIDC_AUDIENCE"))
 		if err != nil {
@@ -228,31 +237,14 @@ func run() error {
 		return err
 	}
 
-	// Rate limit middleware — set RATE_LIMIT_RPS env var to enable.
-	rateLimitRPS, err := envFloat64("RATE_LIMIT_RPS", 0)
-	if err != nil {
-		slog.Error("invalid configuration", slog.String("error", err.Error()))
-		return err
-	}
-	rateLimitBurst, err := envInt("RATE_LIMIT_BURST", 0)
-	if err != nil {
-		slog.Error("invalid configuration", slog.String("error", err.Error()))
-		return err
-	}
-
-	// Middleware order: recovery (outer) → logging → rate limit → auth (inner).
-	// Recovery is outermost so a panic anywhere below it fails one call
-	// instead of the process. Rate limiting sits above auth so that the
-	// expensive part of authentication — signature verification, JWKS
-	// lookups — is itself subject to the limit.
+	// Middleware order: recovery (outer) → logging → auth (inner), with rate
+	// limiting inside auth (authCfg.Throttle). Recovery is outermost so a
+	// panic anywhere below it fails one call instead of the process.
 	middlewares := []flight.ServerMiddleware{
 		duckserver.RecoveryMiddleware(),
 		duckserver.GRPCLoggingMiddleware(),
+		*authMW,
 	}
-	if m := ratelimit.Middleware(rateLimitRPS, rateLimitBurst); m != nil {
-		middlewares = append(middlewares, *m)
-	}
-	middlewares = append(middlewares, *authMW)
 
 	grpcOpts := []grpc.ServerOption{
 		grpc.StatsHandler(otelgrpc.NewServerHandler(
@@ -422,6 +414,40 @@ func run() error {
 		slog.Error("server close error", slog.String("error", err.Error()))
 	}
 	return runErr
+}
+
+// rateLimitsFromEnv reads the two rate limits. Both are on by default; 0
+// turns one off.
+func rateLimitsFromEnv() (*ratelimit.Limits, error) {
+	var cfg ratelimit.Config
+	var err error
+	if cfg.PrincipalRPS, err = envFloat64("RATE_LIMIT_RPS", ratelimit.DefaultPrincipalRPS); err != nil {
+		return nil, err
+	}
+	if cfg.PrincipalBurst, err = envInt("RATE_LIMIT_BURST", ratelimit.DefaultPrincipalBurst); err != nil {
+		return nil, err
+	}
+	if cfg.AuthFailureRPS, err = envFloat64("RATE_LIMIT_AUTH_FAILURE_RPS", ratelimit.DefaultAuthFailureRPS); err != nil {
+		return nil, err
+	}
+	if cfg.AuthFailureBurst, err = envInt("RATE_LIMIT_AUTH_FAILURE_BURST", ratelimit.DefaultAuthFailureBurst); err != nil {
+		return nil, err
+	}
+	if cfg.TrustedProxies, err = ratelimit.ParsePrefixes(os.Getenv("RATE_LIMIT_TRUSTED_PROXIES")); err != nil {
+		return nil, fmt.Errorf("RATE_LIMIT_TRUSTED_PROXIES: %w", err)
+	}
+	for name, v := range map[string]float64{
+		"RATE_LIMIT_RPS": cfg.PrincipalRPS, "RATE_LIMIT_AUTH_FAILURE_RPS": cfg.AuthFailureRPS,
+	} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("%s: %v is not a finite number", name, v)
+		}
+	}
+	slog.Info("rate limits",
+		slog.Float64("principal_rps", cfg.PrincipalRPS), slog.Int("principal_burst", cfg.PrincipalBurst),
+		slog.Float64("auth_failure_rps", cfg.AuthFailureRPS), slog.Int("auth_failure_burst", cfg.AuthFailureBurst),
+		slog.Int("trusted_proxies", len(cfg.TrustedProxies)))
+	return ratelimit.New(cfg), nil
 }
 
 // errForcedShutdown reports that shutdown gave up on in-flight RPCs, so the

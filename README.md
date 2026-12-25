@@ -113,8 +113,11 @@ All configuration is via environment variables:
 | `OIDC_ISSUER`           |                 | OIDC issuer URL; enables JWT validation against its JWKS                                                               |
 | `OIDC_AUDIENCE`         |                 | Required with `OIDC_ISSUER`: the JWT `aud` claim must contain this value. Without it any token the issuer minted for another client would be accepted, so the server refuses to start |
 | `AUTH_DISABLED`         | `false`         | `true`/`1` to run **without authentication**: every network peer runs any SQL. Without it the server refuses to start unless `AUTH_TOKENS`, `AUTH_USERS`, `AUTH_READONLY_TOKENS` or `OIDC_ISSUER` gives it a credential to check. Exclusive with all of them |
-| `RATE_LIMIT_RPS`        | `0`             | Max requests per second (0 = disabled)                                                                                 |
-| `RATE_LIMIT_BURST`      | `0`             | Burst size (0 = defaults to RPS value)                                                                                 |
+| `RATE_LIMIT_RPS`        | `100`           | Requests per second **per authenticated principal**, checked after authentication (0 = off). See [Rate limiting](#rate-limiting) |
+| `RATE_LIMIT_BURST`      | `1000`          | Burst of the per-principal limit (0 = the RPS value)                                                                   |
+| `RATE_LIMIT_AUTH_FAILURE_RPS`   | `1`     | Failed password logins (Handshake) per second **per client address and user name**, checked before the password is (0 = off) |
+| `RATE_LIMIT_AUTH_FAILURE_BURST` | `30`    | Burst of the failed-login limit (0 = the RPS value)                                                                    |
+| `RATE_LIMIT_TRUSTED_PROXIES`    |         | Comma-separated CIDRs/addresses of reverse proxies; a login from one counts by the right-most `x-forwarded-for` address that is not one |
 | `TLS_CERT`              |                 | Path to TLS certificate file (PEM). Must be set together with `TLS_KEY`                                                |
 | `TLS_KEY`               |                 | Path to TLS private key file (PEM). Must be set together with `TLS_CERT`                                               |
 | `TLS_CA`                |                 | Path to CA cert for client verification (mTLS)                                                                         |
@@ -204,7 +207,8 @@ multi-replica deployments so any pod can verify any pod's tokens.
 
 The server refuses to start on a malformed value rather than falling back to a
 default: a typo in `AUTH_USERS`, `RATE_LIMIT_RPS` or `MAX_RESULT_BYTES` would
-otherwise silently disable authentication, rate limiting or the result cap. It
+otherwise silently disable authentication, rate limiting or the result cap.
+`NaN` and `Inf` are refused as rates. It
 logs one explicit line at startup saying which auth backends are active, or
 `AUTH DISABLED` with `AUTH_DISABLED=true`.
 
@@ -217,6 +221,61 @@ for. Once they answer, wrong credentials still stop it at once.
 
 `AUTH_JWT_SECRET` also keys the session cookies described next: set it for
 multi-replica deployments so a cookie minted by one pod verifies on another.
+
+### Rate limiting
+
+Two limits, both on by default, both answered with `ResourceExhausted`. There is
+no global limit: one bucket shared by everybody, in front of authentication,
+lets a client without any credential spend it and lock every real user out, and
+a BI tool's burst did the same to everyone else by accident.
+
+- **Per principal, after authentication** (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`,
+  default 100 per second, burst 1000). A principal is a user of `AUTH_USERS`
+  (Handshake logins and the tokens they issue together), an OIDC subject, or one
+  static token. The burst is sized for Excel or Power BI over ODBC, which send a
+  metadata call per table and three RPCs per query, hundreds within a second or
+  two of a refresh. All the clients that share one credential share its
+  budget: give a service that fans many users out over one token a rate to
+  match, or 0. With `AUTH_DISABLED` every request is one principal, so this is
+  a global limit there.
+- **Failed password logins, per client address and user name**
+  (`RATE_LIMIT_AUTH_FAILURE_RPS`, `RATE_LIMIT_AUTH_FAILURE_BURST`, default 1 per
+  second, burst 30). A Handshake with `Basic` credentials takes a token from
+  its bucket before the password is checked and gives it back when the password
+  is right, so only wrong passwords spend it. Once a bucket is out, its logins
+  are refused unchecked, a right password included, since anything else would
+  tell a guesser which guess was right. Names that are not in `AUTH_USERS`
+  share one name per address, which keeps the table bounded; once a guesser
+  has spent it, an unknown name answers `ResourceExhausted` where a known one
+  with budget left answers `Unauthenticated`, which tells user names apart.
+
+The client address is the TCP peer (an IPv6 address by its /64). Behind a
+reverse proxy that is the proxy's, for every client, and then one client
+guessing a user's password locks that user's logins out for everyone until it
+stops. `RATE_LIMIT_TRUSTED_PROXIES` (comma-separated CIDRs or addresses) names
+the proxies: a request from one of them counts by the right-most
+`x-forwarded-for` address that is not one, which is the one the outermost
+trusted proxy saw. Entries left of it are whatever the client sent and are never
+used. List only the proxies' own addresses, and only proxies that append to
+the header (Traefik and Envoy do): a listed address is believed about whom it
+forwards for, so trusting a whole pod network lets any pod in it pick its own
+key, or a victim's. The proxy must also see the real client address: on k3s,
+Traefik behind its service load balancer sees it only with
+`externalTrafficPolicy: Local`.
+
+Bearer tokens are not limited before they are checked. They can't be guessed
+(static tokens are compared whole, JWTs are signed with `AUTH_JWT_SECRET` or the
+IdP's key), so refusing them unchecked would throttle no brute force and only
+let a flood of junk refuse real users. Rejecting junk costs a header parse, a
+hash and at most one signature check, and keyfunc refreshes the JWKS for an
+unknown key id at most once in 5 minutes. `AUTH_TOKENS` values must therefore
+be long random strings. The principal table holds at most 10,000 entries and
+the failed-login table 100,000; idle ones are dropped, and keys that do not fit
+share one bucket.
+
+Health RPCs are exempt from both limits, as from authentication: shedding a
+probe turns a load spike into a restart loop. `flightsql_ratelimit_rejected_total`
+counts refusals by `limit` (`principal`, `auth_failure`).
 
 ### Sessions: when a client needs cookies
 
