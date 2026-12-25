@@ -10,6 +10,8 @@ import "math"
 // (`openssl rand -hex 16`); a 32-character random hex string meets it
 // exactly. A random 22-character base64 string usually passes, but one
 // without a digit or symbol (about 1 in 100) does not: use 24 or more.
+// It holds all the more for AUTH_JWT_SECRET, which a handshake token lets
+// anyone test offline.
 const MinSecretBits = 128
 
 // EstimatedBits estimates the entropy of token as length × log2(alphabet).
@@ -61,9 +63,9 @@ func EstimatedBits(token string) float64 {
 
 // WeakJWTSecret reports whether a set AUTH_JWT_SECRET is below
 // MinSecretBits. Unset is not weak: the server then generates a random one.
-// A set secret shorter than minJWTSecretLen is refused by Middleware when
-// AUTH_USERS is set; this catches what passes that floor, or keys only the
-// session cookies, and is still weak (32 digits estimate at 106 bits).
+// Middleware refuses one shorter than minJWTSecretLen when AUTH_USERS is set;
+// this flags one that passes that floor yet estimates below MinSecretBits
+// (32 digits estimate at 106 bits).
 func WeakJWTSecret(secret []byte) bool {
 	return len(secret) > 0 && EstimatedBits(string(secret)) < MinSecretBits
 }

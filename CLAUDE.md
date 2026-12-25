@@ -545,11 +545,11 @@ All via environment variables. See README.md for the full table. Key ones:
 - A static token (`AUTH_TOKENS`, `AUTH_READONLY_TOKENS`) estimated below
   128 bits (`auth.EstimatedBits`) logs a WARN at startup naming the variable
   and the entry's position, never the token. A warning, not a refusal, so
-  running deployments keep booting. A set `AUTH_JWT_SECRET` below 128 bits
-  warns the same way; below 32 bytes with `AUTH_USERS` it is refused
-  (`minJWTSecretLen`), since HS256 is guessable offline. Without `AUTH_USERS`
-  it keys only session cookies, whose forgery selects among the forger's own
-  sessions, so it is not refused there
+  running deployments keep booting. With `AUTH_USERS`, an `AUTH_JWT_SECRET`
+  below 32 bytes is refused (`minJWTSecretLen`) and one below 128 bits warns,
+  since a handshake token lets anyone test HS256 guesses offline. Without
+  `AUTH_USERS` it keys only session cookies, whose forgery selects among the
+  forger's own sessions, so it is neither refused nor warned about
 - `OIDC_ISSUER` needs `OIDC_AUDIENCE`; `S3_ENDPOINT` is TLS unless
   `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — per authenticated principal (default

@@ -108,7 +108,7 @@ All configuration is via environment variables:
 | `MAX_RESULT_BYTES`      | `0`             | Max bytes per query result, counting nested/dictionary data (0 = unlimited). Exceeding it fails the stream with `ResourceExhausted` |
 | `AUTH_TOKENS`           |                 | Comma-separated opaque bearer tokens (long-lived API keys)                                                             |
 | `AUTH_USERS`            |                 | Comma-separated `user:password` pairs for the Flight Handshake basic-auth flow                                         |
-| `AUTH_JWT_SECRET`       |                 | HMAC secret signing handshake-issued JWTs (used when `AUTH_USERS` is set; min 32 bytes; auto-generated with a warning if unset) |
+| `AUTH_JWT_SECRET`       |                 | HMAC secret signing handshake-issued JWTs (with `AUTH_USERS`; min 32 bytes there) and keying session cookies; auto-generated if unset |
 | `AUTH_JWT_TTL`          | `1h`            | Lifetime of handshake-issued JWTs                                                                                      |
 | `OIDC_ISSUER`           |                 | OIDC issuer URL; enables JWT validation against its JWKS                                                               |
 | `OIDC_AUDIENCE`         |                 | Required with `OIDC_ISSUER`: the JWT `aud` claim must contain this value. Without it any token the issuer minted for another client would be accepted, so the server refuses to start |
@@ -215,12 +215,12 @@ databow --driver flightsql --uri grpc+tcp://localhost:31337 \
   --username alice --password secret123 --query "SELECT 1"
 ```
 
-`AUTH_JWT_SECRET` must be at least 32 bytes, and must be set explicitly for
-multi-replica deployments so any pod can verify any pod's tokens. With
-`AUTH_USERS` set, a shorter one stops the server. A set secret estimated below
-128 bits, the same estimate as for static tokens, logs a `WARN` at startup
-without the secret: anyone holding one token it signed can test guesses offline
-and without limit, so 32 digits pass the length check and still warn. Use
+With `AUTH_USERS` set, `AUTH_JWT_SECRET` must be at least 32 bytes, or the
+server stops, and it must be set explicitly for multi-replica deployments so
+any pod can verify any pod's tokens. A secret estimated below 128 bits, the
+same estimate as for static tokens, also logs a `WARN` at startup without the
+secret: anyone holding one token it signed can test guesses offline and without
+limit, so 32 digits pass the length check and still warn. Use
 `openssl rand -hex 32`.
 
 The server refuses to start on a malformed value rather than falling back to a

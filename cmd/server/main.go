@@ -310,7 +310,9 @@ func run() error {
 			slog.Bool("read_only_sessions", cfg.ReadOnly != nil))
 		warnWeakStaticTokens("AUTH_TOKENS", authCfg.StaticTokens)
 		warnWeakStaticTokens("AUTH_READONLY_TOKENS", authCfg.ReadOnlyStaticTokens)
-		warnWeakJWTSecret(authCfg.JWTSecret)
+		if len(authCfg.Users) > 0 {
+			warnWeakJWTSecret(authCfg.JWTSecret)
+		}
 		if !tlsEnabled {
 			slog.Warn("auth is enabled but TLS is not; credentials and bearer tokens cross the network in cleartext")
 		}
@@ -537,17 +539,18 @@ func warnWeakStaticTokens(name string, tokens []string) {
 }
 
 // warnWeakJWTSecret logs a WARN when AUTH_JWT_SECRET is set but estimated
-// below auth.MinSecretBits, never the secret. Anyone holding one token it
-// signed can test guesses offline, without limit, and a recovered secret mints
-// tokens for any user and session id (and session cookies). Below 32 bytes
-// with AUTH_USERS set, auth.Middleware already refused to start; this warns
-// rather than refuses for what passes that floor, which is beyond offline
-// guessing unless it is a pattern the estimate cannot see either, and so that
-// a running deployment keeps booting.
+// below auth.MinSecretBits, never the secret. It is called only with
+// AUTH_USERS set: anyone holding one handshake token can then test guesses
+// offline, without limit, and a recovered secret mints tokens for any user and
+// session id. Without AUTH_USERS the secret keys only session cookies, and a
+// forged cookie still needs the forger's own credential (cookie.go), so there
+// is nothing to warn about. Below 32 bytes auth.Middleware has already refused
+// to start; at 32 bytes or more only an all-digit secret warns, and that is
+// still at least 106 bits, so a warning, not a refusal.
 func warnWeakJWTSecret(secret []byte) {
 	if auth.WeakJWTSecret(secret) {
-		slog.Warn("AUTH_JWT_SECRET is weak: handshake tokens and session cookies signed with it can be "+
-			"brute-forced offline; replace it with a long random string (openssl rand -hex 32)",
+		slog.Warn("AUTH_JWT_SECRET is weak: anyone holding a handshake token signed with it can "+
+			"test guesses offline; replace it with a long random string (openssl rand -hex 32)",
 			slog.String("variable", "AUTH_JWT_SECRET"), slog.Int("min_bits", auth.MinSecretBits))
 	}
 }
