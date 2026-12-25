@@ -197,6 +197,9 @@ func TestClientKey(t *testing.T) {
 			t.Errorf("%s: clientKey = %q, want %q", tc.name, got, tc.want)
 		}
 	}
+	if _, err := ParsePrefixes("::ffff:10.0.0.0/104"); err == nil {
+		t.Error("ParsePrefixes accepted a mapped prefix that would match nothing")
+	}
 	if _, err := ParsePrefixes("10.0.0.0/8,proxy"); err == nil {
 		t.Error("ParsePrefixes accepted a host name")
 	}

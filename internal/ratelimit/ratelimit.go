@@ -88,6 +88,11 @@ func ParsePrefixes(s string) ([]netip.Prefix, error) {
 			continue
 		}
 		if p, err := netip.ParsePrefix(f); err == nil {
+			// Addresses are unmapped before matching, so a mapped IPv4
+			// prefix would match nothing.
+			if p.Addr().Is4In6() {
+				return nil, fmt.Errorf("%q: write an IPv4-mapped prefix as IPv4", f)
+			}
 			out = append(out, p.Masked())
 			continue
 		}

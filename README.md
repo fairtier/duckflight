@@ -256,7 +256,12 @@ stops. `RATE_LIMIT_TRUSTED_PROXIES` (comma-separated CIDRs or addresses) names
 the proxies: a request from one of them counts by the right-most
 `x-forwarded-for` address that is not one, which is the one the outermost
 trusted proxy saw. Entries left of it are whatever the client sent and are never
-used. List only proxies that append to the header (Traefik and Envoy do).
+used. List only the proxies' own addresses, and only proxies that append to
+the header (Traefik and Envoy do): a listed address is believed about whom it
+forwards for, so trusting a whole pod network lets any pod in it pick its own
+key, or a victim's. The proxy must also see the real client address: on k3s,
+Traefik behind its service load balancer sees it only with
+`externalTrafficPolicy: Local`.
 
 Bearer tokens are not limited before they are checked. They can't be guessed
 (static tokens are compared whole, JWTs are signed with `AUTH_JWT_SECRET` or the
