@@ -106,6 +106,11 @@ so all middleware goes through `NewServerWithMiddleware`'s middleware slice.
 Middleware order: logging (outer) → auth → rate limit (inner) — unauthenticated
 requests are rejected before consuming rate limit tokens.
 
+Superseded: the global limiter later moved above auth, and after the
+2026-12-19 security audit was replaced by a per-principal limit and a
+failed-auth limit per address, both inside auth (CLAUDE.md, "Rate limits live
+inside auth").
+
 ---
 
 ## 7. Savepoints

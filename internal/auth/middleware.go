@@ -27,6 +27,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -149,6 +150,36 @@ type Config struct {
 	// (AUTH_READONLY_USERS). Decided per request from the token's subject,
 	// so changing the list affects tokens already issued.
 	ReadOnlyUsers []string
+	// Throttle, if non-nil, limits failed authentication before a
+	// credential is checked and requests per principal after it.
+	Throttle Throttle
+}
+
+// Throttle is the rate limiting the middleware applies around each
+// credential check (implemented by internal/ratelimit). It runs inside the
+// middleware rather than as a layer of its own because both of its limits
+// need what only authentication knows: whether the credential was good, and
+// whose it is.
+type Throttle interface {
+	// Admit runs before the credential is checked. credential is the request's
+	// whole authorization header value, "" when there is none. An error
+	// refuses the request unchecked.
+	Admit(ctx context.Context, credential string) (Attempt, error)
+	// AdmitAnonymous is the per-principal limit of a server without
+	// authentication.
+	AdmitAnonymous(ctx context.Context) error
+}
+
+// Attempt is one admitted credential check; exactly one of its methods is
+// called with the outcome.
+type Attempt interface {
+	// Fail records that the credential was refused.
+	Fail(ctx context.Context)
+	// Succeed records that the credential authenticated principal, and
+	// applies the principal's own limit; an error refuses the request.
+	// alsoKnown are further authorization header values the client now holds
+	// on the strength of this one (the bearer token a handshake issued).
+	Succeed(ctx context.Context, principal string, alsoKnown ...string) error
 }
 
 // Backends names the auth backends a Config enables, for the startup log line.
@@ -186,7 +217,7 @@ func Middleware(cfg Config) (*flight.ServerMiddleware, error) {
 	case cfg.Disabled && (hasBackend || len(cfg.ReadOnlyUsers) > 0):
 		return nil, errors.New("AUTH_DISABLED is set together with an auth backend; choose one")
 	case cfg.Disabled:
-		return anonymousMiddleware(), nil
+		return anonymousMiddleware(cfg.Throttle), nil
 	case !hasBackend:
 		return nil, ErrNoBackend
 	}
@@ -196,6 +227,7 @@ func Middleware(cfg Config) (*flight.ServerMiddleware, error) {
 		staticTokens:  make(map[[sha256.Size]byte]bool, len(cfg.StaticTokens)+len(cfg.ReadOnlyStaticTokens)),
 		oidc:          cfg.OIDC,
 		readOnlyUsers: make(map[string]bool, len(cfg.ReadOnlyUsers)),
+		throttle:      cfg.Throttle,
 	}
 	for _, t := range cfg.StaticTokens {
 		v.staticTokens[sha256.Sum256([]byte(t))] = false
@@ -288,6 +320,53 @@ type validator struct {
 	// clients a per-client session id independent of the transport. Always
 	// non-nil when the middleware is enabled.
 	cookies *cookieAuthority
+	// throttle is nil when no limit is configured.
+	throttle Throttle
+}
+
+// checked runs verify, which checks the request's credential and returns its
+// principal, between the throttle's Admit and its verdict.
+func (v *validator) checked(ctx context.Context, verify func() (principal string, alsoKnown []string, err error)) error {
+	if v.throttle == nil {
+		_, _, err := verify()
+		return err
+	}
+	att, err := v.throttle.Admit(ctx, rawAuthorization(ctx))
+	if err != nil {
+		return err
+	}
+	principal, alsoKnown, err := verify()
+	if err != nil {
+		att.Fail(ctx)
+		return err
+	}
+	return att.Succeed(ctx, principal, alsoKnown...)
+}
+
+// rawAuthorization is the request's authorization header as the throttle
+// keys it: the first value, trimmed, "" when absent.
+func rawAuthorization(ctx context.Context) string {
+	md, _ := metadata.FromIncomingContext(ctx)
+	vals := md.Get(authHeader)
+	if len(vals) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(vals[0])
+}
+
+// principalKey names whom a rate limit counts an identity against. Every
+// static token has the subject "static", so a static token counts by its
+// digest; the key lives in memory only and is never logged.
+func principalKey(id Identity, token string) string {
+	switch id.Method {
+	case MethodStatic:
+		sum := sha256.Sum256([]byte(token))
+		return "static:" + hex.EncodeToString(sum[:8])
+	case MethodJWT:
+		return "user:" + id.Subject
+	default:
+		return id.Method + ":" + id.Subject
+	}
 }
 
 // credentialFromContext pulls `Authorization: <scheme> <credential>` out of the
@@ -319,14 +398,24 @@ func credentialFromContext(ctx context.Context) (scheme, credential string, err 
 // authenticate validates the bearer token on a non-Handshake call and returns
 // a context carrying the resulting [Identity].
 func (v *validator) authenticate(ctx context.Context) (context.Context, error) {
-	scheme, credential, err := credentialFromContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if scheme != bearerScheme {
-		return nil, status.Errorf(codes.Unauthenticated, "unsupported authorization scheme %q", scheme)
-	}
-	id, setCookie, err := v.identify(ctx, credential)
+	var (
+		id        Identity
+		setCookie string
+	)
+	err := v.checked(ctx, func() (string, []string, error) {
+		scheme, credential, err := credentialFromContext(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		if scheme != bearerScheme {
+			return "", nil, status.Errorf(codes.Unauthenticated, "unsupported authorization scheme %q", scheme)
+		}
+		id, setCookie, err = v.identify(ctx, credential)
+		if err != nil {
+			return "", nil, err
+		}
+		return principalKey(id, credential), nil, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -364,11 +453,9 @@ func (v *validator) authenticate(ctx context.Context) (context.Context, error) {
 // new: the JDBC driver opens with it and then sends the same token with every
 // call, which is where its rights are decided.
 func (v *validator) handshake(srv any, ss grpc.ServerStream, handler grpc.StreamHandler) error {
-	scheme, credential, err := credentialFromContext(ss.Context())
-	if err != nil {
-		return err
-	}
-	if scheme != basicScheme {
+	// Anything but Basic, a missing or malformed header included, is checked
+	// as on any other call, which also refuses it the same way.
+	if scheme, _, err := credentialFromContext(ss.Context()); err != nil || scheme != basicScheme {
 		ctx, err := v.authenticate(ss.Context())
 		if err != nil {
 			return err
@@ -376,20 +463,31 @@ func (v *validator) handshake(srv any, ss grpc.ServerStream, handler grpc.Stream
 		return handler(srv, &wrappedStream{ServerStream: ss, ctx: ctx})
 	}
 
-	raw, err := base64.RawStdEncoding.DecodeString(credential)
-	if err != nil {
-		if raw, err = base64.StdEncoding.DecodeString(credential); err != nil {
-			return status.Errorf(codes.Unauthenticated, "invalid basic auth encoding: %s", err)
+	var token string
+	err := v.checked(ss.Context(), func() (string, []string, error) {
+		_, credential, err := credentialFromContext(ss.Context())
+		if err != nil {
+			return "", nil, err
 		}
-	}
-	// A credential without a colon has no password field at all. Splitting and
-	// indexing blindly is what panics arrow-go's own middleware.
-	username, password, found := strings.Cut(string(raw), ":")
-	if !found {
-		return status.Error(codes.Unauthenticated, "malformed basic auth credential: expected 'username:password'")
-	}
-
-	token, err := v.issueToken(username, password)
+		raw, err := base64.RawStdEncoding.DecodeString(credential)
+		if err != nil {
+			if raw, err = base64.StdEncoding.DecodeString(credential); err != nil {
+				return "", nil, status.Errorf(codes.Unauthenticated, "invalid basic auth encoding: %s", err)
+			}
+		}
+		// A credential without a colon has no password field at all. Splitting
+		// and indexing blindly is what panics arrow-go's own middleware.
+		username, password, found := strings.Cut(string(raw), ":")
+		if !found {
+			return "", nil, status.Error(codes.Unauthenticated, "malformed basic auth credential: expected 'username:password'")
+		}
+		token, err = v.issueToken(username, password)
+		if err != nil {
+			return "", nil, err
+		}
+		// The issued token is as good as the password it was issued for.
+		return "user:" + username, []string{bearerScheme + " " + token}, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -584,8 +682,13 @@ type anonymousReadOnlyCtxKey struct{}
 // anonymousMiddleware is the middleware of a server with AUTH_DISABLED. It
 // authenticates nobody, and still applies [ReadOnlyHeader]: a caller that asks
 // for a read-only session gets one (or a refusal), never a read-write one.
-func anonymousMiddleware() *flight.ServerMiddleware {
+func anonymousMiddleware(throttle Throttle) *flight.ServerMiddleware {
 	withHeader := func(ctx context.Context) (context.Context, error) {
+		if throttle != nil {
+			if err := throttle.AdmitAnonymous(ctx); err != nil {
+				return nil, err
+			}
+		}
 		ro, err := readOnlyRequested(ctx)
 		if err != nil || !ro {
 			return ctx, err

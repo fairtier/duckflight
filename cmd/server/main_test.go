@@ -96,3 +96,23 @@ func TestEnvParsersFallBackWhenUnset(t *testing.T) {
 		t.Errorf("envDuration = %v, %v; want 1m, nil", d, err)
 	}
 }
+
+// TestRateLimitsFromEnv: both limits are on by default, 0 turns one off, and
+// a rate that is not a finite number is refused rather than read as "no limit"
+// (a NaN rate never runs out).
+func TestRateLimitsFromEnv(t *testing.T) {
+	if l, err := rateLimitsFromEnv(); err != nil || l == nil {
+		t.Fatalf("defaults: %v, %v; want limits", l, err)
+	}
+	t.Setenv("RATE_LIMIT_RPS", "0")
+	t.Setenv("RATE_LIMIT_AUTH_FAILURE_RPS", "0")
+	if l, err := rateLimitsFromEnv(); err != nil || l != nil {
+		t.Fatalf("both 0: %v, %v; want nil, nil", l, err)
+	}
+	for _, v := range []string{"NaN", "Inf", "-Inf"} {
+		t.Setenv("RATE_LIMIT_AUTH_FAILURE_RPS", v)
+		if _, err := rateLimitsFromEnv(); err == nil {
+			t.Errorf("RATE_LIMIT_AUTH_FAILURE_RPS=%s accepted", v)
+		}
+	}
+}

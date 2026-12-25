@@ -245,13 +245,22 @@ spec:
             - name: OIDC_AUDIENCE
               value: {{ .Values.oidc.audience | quote }}
             {{- end }}
-            {{- if .Values.rateLimit.rps }}
+            {{- /* 0 is a value here (that limit off), so test for unset, not falsy */}}
+            {{- if not (kindIs "invalid" .Values.rateLimit.rps) }}
             - name: RATE_LIMIT_RPS
               value: {{ .Values.rateLimit.rps | quote }}
             {{- end }}
-            {{- if .Values.rateLimit.burst }}
+            {{- if not (kindIs "invalid" .Values.rateLimit.burst) }}
             - name: RATE_LIMIT_BURST
               value: {{ .Values.rateLimit.burst | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.rateLimit.authFailureRps) }}
+            - name: RATE_LIMIT_AUTH_FAILURE_RPS
+              value: {{ .Values.rateLimit.authFailureRps | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.rateLimit.authFailureBurst) }}
+            - name: RATE_LIMIT_AUTH_FAILURE_BURST
+              value: {{ .Values.rateLimit.authFailureBurst | quote }}
             {{- end }}
             {{- if .Values.otel.endpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

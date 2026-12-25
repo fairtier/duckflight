@@ -113,8 +113,10 @@ All configuration is via environment variables:
 | `OIDC_ISSUER`           |                 | OIDC issuer URL; enables JWT validation against its JWKS                                                               |
 | `OIDC_AUDIENCE`         |                 | Required with `OIDC_ISSUER`: the JWT `aud` claim must contain this value. Without it any token the issuer minted for another client would be accepted, so the server refuses to start |
 | `AUTH_DISABLED`         | `false`         | `true`/`1` to run **without authentication**: every network peer runs any SQL. Without it the server refuses to start unless `AUTH_TOKENS`, `AUTH_USERS`, `AUTH_READONLY_TOKENS` or `OIDC_ISSUER` gives it a credential to check. Exclusive with all of them |
-| `RATE_LIMIT_RPS`        | `0`             | Max requests per second (0 = disabled)                                                                                 |
-| `RATE_LIMIT_BURST`      | `0`             | Burst size (0 = defaults to RPS value)                                                                                 |
+| `RATE_LIMIT_RPS`        | `100`           | Requests per second **per authenticated principal**, checked after authentication (0 = off). See [Rate limiting](#rate-limiting) |
+| `RATE_LIMIT_BURST`      | `1000`          | Burst of the per-principal limit (0 = the RPS value)                                                                   |
+| `RATE_LIMIT_AUTH_FAILURE_RPS`   | `1`     | Failed authentication attempts per second **per client address**, checked before a credential is (0 = off)            |
+| `RATE_LIMIT_AUTH_FAILURE_BURST` | `30`    | Burst of the failed-authentication limit (0 = the RPS value)                                                           |
 | `TLS_CERT`              |                 | Path to TLS certificate file (PEM). Must be set together with `TLS_KEY`                                                |
 | `TLS_KEY`               |                 | Path to TLS private key file (PEM). Must be set together with `TLS_CERT`                                               |
 | `TLS_CA`                |                 | Path to CA cert for client verification (mTLS)                                                                         |
@@ -204,7 +206,8 @@ multi-replica deployments so any pod can verify any pod's tokens.
 
 The server refuses to start on a malformed value rather than falling back to a
 default: a typo in `AUTH_USERS`, `RATE_LIMIT_RPS` or `MAX_RESULT_BYTES` would
-otherwise silently disable authentication, rate limiting or the result cap. It
+otherwise silently disable authentication, rate limiting or the result cap.
+`NaN` and `Inf` are refused as rates. It
 logs one explicit line at startup saying which auth backends are active, or
 `AUTH DISABLED` with `AUTH_DISABLED=true`.
 
@@ -217,6 +220,44 @@ for. Once they answer, wrong credentials still stop it at once.
 
 `AUTH_JWT_SECRET` also keys the session cookies described next: set it for
 multi-replica deployments so a cookie minted by one pod verifies on another.
+
+### Rate limiting
+
+Two limits, both on by default, both answered with `ResourceExhausted`. There is
+no global limit: one bucket shared by everybody lets a client without any
+credential spend it and lock every real user out, and a BI tool's burst did the
+same to everyone else by accident.
+
+- **Per principal, after authentication** (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`,
+  default 100 per second, burst 1000). A principal is a user of `AUTH_USERS`
+  (password and issued tokens together), an OIDC subject, or one static token.
+  The burst is sized for Excel or Power BI over ODBC, which send a metadata
+  call per table and three RPCs per query, hundreds within a second or two
+  of a refresh. With `AUTH_DISABLED` every request is one principal, so this
+  is a global limit there.
+- **Failed authentication, per client address** (`RATE_LIMIT_AUTH_FAILURE_RPS`,
+  `RATE_LIMIT_AUTH_FAILURE_BURST`, default 1 per second, burst 30). Every
+  credential check takes a token from its address's bucket before it runs, and
+  a good credential gives it back, so only failures (a missing header
+  included) spend it. Once an address is out, its requests are refused before
+  their credential is checked, which is what throttles guessing a password or
+  token, and also caps the signature checks a flood of forged OIDC tokens
+  costs. An IPv6 address counts by its /64.
+
+The address is the TCP peer. No forwarding header is trusted, since any
+client can write one, so behind a proxy (the chart's GRPCRoute through a
+gateway) every client shares the proxy's address and one failure budget. That
+is why a credential that authenticated within the last hour, and a token
+issued by a Handshake with one, skip the failure check: a flood of bad
+credentials does not stop users already working from the same address. A
+credential the server has not seen succeed does wait for the address to
+recover, a new OIDC token after a refresh included. Each table (principals,
+addresses, known credentials) holds at most 10,000 entries; idle ones are
+dropped, and addresses that do not fit share one bucket.
+
+Health RPCs are exempt from both limits, as from authentication: shedding a
+probe turns a load spike into a restart loop. `flightsql_ratelimit_rejected_total`
+counts refusals by `limit` (`principal`, `auth_failure`).
 
 ### Sessions: when a client needs cookies
 

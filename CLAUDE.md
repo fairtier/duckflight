@@ -68,7 +68,7 @@ internal/
   auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → none)
   auth/jwt.go                HS256 token mint/verify with sid (session id) claim
   auth/cookie.go             HMAC-signed session cookie mint/verify/parse (Flight arrow_flight_session_id)
-  ratelimit/middleware.go    Token-bucket rate limit flight.ServerMiddleware
+  ratelimit/                 auth.Throttle: per-principal limit after auth, failed-auth limit per peer address before it (bounded keyed buckets)
   session/manager.go         Pins one DuckDB connection per Flight session, idle reaper
   session/metrics.go         Per-manager instruments (active gauge, created/evicted counters)
   server/
@@ -370,17 +370,36 @@ What the driver can't do is in the README's "Excel and Power BI".
 **Write serialization.** `Engine.WriteMu` mutex exists but is currently unused
 in shipping code. DuckDB handles single-writer semantics per connection.
 
-**Middleware order** (`cmd/server/main.go`): recovery (outer) → logging → rate
-limit → auth (inner). Recovery is outermost because gRPC does not recover
+**Middleware order** (`cmd/server/main.go`): recovery (outer) → logging → auth
+(inner), with rate limiting inside auth. Recovery is outermost because gRPC does not recover
 handler panics — one panic anywhere below it would otherwise kill the process
 and every in-flight query with it. It covers the handler's goroutine only: every
 goroutine that feeds a DoGet stream defers `recoverStream` as well, and code
 there must not assert a concrete Arrow string type, because a client's own
 `SET produce_arrow_string_view`/`arrow_large_buffer_size` changes what DuckDB
-returns on its session (`stringColumn`, `conformColumns`). Rate limiting sits *above* auth so that
-signature verification and JWKS lookups are themselves rate limited. Health
-RPCs bypass both auth and the rate limiter: probes can't carry tokens, and
+returns on its session (`stringColumn`, `conformColumns`). Health
+RPCs bypass both auth and the rate limits: probes can't carry tokens, and
 shedding a probe turns a load spike into a restart loop.
+
+**Rate limits live inside auth** (`auth.Throttle`, implemented by
+`internal/ratelimit`). There used to be one global bucket *above* auth, so that
+signature checks were limited too; the 2026-12-19 audit found that it let a
+client with no credential spend the whole budget and lock out every user. Both
+limits now need what only auth knows. The per-principal limit
+(`RATE_LIMIT_RPS`/`BURST`) runs after a credential succeeded, keyed by user,
+OIDC subject or static-token digest (all static tokens share the subject
+`static`). The failed-auth limit (`RATE_LIMIT_AUTH_FAILURE_*`) is keyed by peer
+address (IPv6 by /64, never a forwarding header): a check takes a token before
+it runs and a success refunds it, so only failures spend it and an exhausted
+address is refused *before* its credential is checked — that is the
+brute-force throttle and the cap on signature checks. Behind a proxy all
+clients share one address, so a credential that succeeded in the last hour (and
+a token a Handshake issued with it) skips the failure check: a flood does not
+stop the users already working there. The buckets are hand-rolled, not
+`x/time/rate`, because `Reservation.Cancel` restores nothing once its time has
+passed, which is always the case after a check. Every table is capped at
+10,000 keys (`TestKeysBounded`). keyfunc already limits JWKS refreshes on an
+unknown `kid` to one per 5 minutes.
 
 **Startup waits for other services** (`cmd/server/wait.go`). The engine needs
 the catalog and its token endpoint to start, and `OIDC_ISSUER` if set. The
@@ -441,7 +460,7 @@ infrastructure underneath it.
 | `flightsql_transactions_total`            | Counter   | `action` (begin/commit/rollback/reaped)       |
 | `flightsql_transactions_active`           | Gauge     | —                                             |
 | `flightsql_prepared_statements_active`    | Gauge     | —                                             |
-| `flightsql_ratelimit_rejected_total`      | Counter   | —                                             |
+| `flightsql_ratelimit_rejected_total`      | Counter   | `limit` (principal/auth_failure)              |
 | `duckflight_pool_connections_idle`        | Gauge     | —                                             |
 | `duckflight_pool_connections_max`         | Gauge     | —                                             |
 | `duckflight_pool_acquire_duration_seconds`| Histogram | —                                             |
@@ -516,8 +535,9 @@ All via environment variables. See README.md for the full table. Key ones:
   open, and the read-only header still works there (`auth.anonymousMiddleware`)
 - `OIDC_ISSUER` needs `OIDC_AUDIENCE`; `S3_ENDPOINT` is TLS unless
   `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
-- `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — global token-bucket rate limiter (0 =
-  disabled)
+- `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — per authenticated principal (default
+  100/s, burst 1000); `RATE_LIMIT_AUTH_FAILURE_RPS`, `_BURST` — failed auth
+  per peer address (default 1/s, burst 30). 0 turns one off (README "Rate limiting")
 - `LOG_LEVEL` — slog level (DEBUG, INFO, WARN, ERROR)
 - `RECONCILE_SQL_PATH` — operator-managed SQL file (typically a mounted
   Secret), executed instance-wide at startup and re-executed on content
@@ -542,7 +562,8 @@ All via environment variables. See README.md for the full table. Key ones:
 - **metering_test.go** — Unit tests for meteredReader
 - **engine_test.go** — Engine init and pool tests
 - **middleware_test.go** — Auth token validation
-- **ratelimit/middleware_test.go** — Rate limit middleware tests
+- **ratelimit/ratelimit_test.go** — bucket, refund, known-credential and bounds logic on a fake clock
+- **ratelimit/server_test.go** — both limits through the real auth middleware over gRPC (a second client address via 127.0.0.2)
 - **iceberg_integration_test.go** — Full Docker stack via testcontainers (
   `duckdb_arrow`)
 - **sqlalchemy_integration_test.go** — Spins up a Python container running

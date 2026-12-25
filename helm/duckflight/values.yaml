@@ -144,9 +144,19 @@ oidc:
   issuer: ""    # full issuer URL; enables OIDC bearer-token acceptance
   audience: ""  # required with issuer: the JWT `aud` must match
 
+# Rate limits (README "Rate limiting"). Unset (~) leaves the server's
+# default; 0 turns a limit off.
 rateLimit:
-  rps: 0      # requests per second (0 = disabled)
-  burst: 0    # burst size
+  # Per authenticated principal, after authentication (RATE_LIMIT_RPS/BURST).
+  # Server default 100 rps, burst 1000: a BI tool's refresh burst passes.
+  rps: ~
+  burst: ~
+  # Failed authentication, per client address, checked before a credential is
+  # (RATE_LIMIT_AUTH_FAILURE_RPS/BURST). Server default 1 per second, burst 30.
+  # Behind a proxy every client shares the proxy's address; credentials that
+  # authenticated within the last hour are exempt.
+  authFailureRps: ~
+  authFailureBurst: ~
 
 otel:
   endpoint: ""    # OTLP endpoint
