@@ -216,7 +216,12 @@ databow --driver flightsql --uri grpc+tcp://localhost:31337 \
 ```
 
 `AUTH_JWT_SECRET` must be at least 32 bytes, and must be set explicitly for
-multi-replica deployments so any pod can verify any pod's tokens.
+multi-replica deployments so any pod can verify any pod's tokens. With
+`AUTH_USERS` set, a shorter one stops the server. A set secret estimated below
+128 bits, the same estimate as for static tokens, logs a `WARN` at startup
+without the secret: anyone holding one token it signed can test guesses offline
+and without limit, so 32 digits pass the length check and still warn. Use
+`openssl rand -hex 32`.
 
 The server refuses to start on a malformed value rather than falling back to a
 default: a typo in `AUTH_USERS`, `RATE_LIMIT_RPS` or `MAX_RESULT_BYTES` would

@@ -2,15 +2,15 @@ package auth
 
 import "math"
 
-// MinStaticTokenBits is the strength below which a static token earns a
-// startup warning. Static tokens are not throttled before they are checked
+// MinSecretBits is the strength below which a static token or
+// AUTH_JWT_SECRET earns a startup warning. Static tokens are not throttled before they are checked
 // (README "Rate limiting"): guessing is held off by the token's size alone,
 // so it must be out of reach of an online attacker with unlimited time.
 // 128 bits is the usual security level for a secret that never expires
 // (`openssl rand -hex 16`); a 32-character random hex string meets it
 // exactly. A random 22-character base64 string usually passes, but one
 // without a digit or symbol (about 1 in 100) does not: use 24 or more.
-const MinStaticTokenBits = 128
+const MinSecretBits = 128
 
 // EstimatedBits estimates the entropy of token as length × log2(alphabet).
 // The alphabet is 16 when every character is a hex digit (the common
@@ -59,13 +59,22 @@ func EstimatedBits(token string) float64 {
 	return float64(n) * math.Log2(float64(alphabet))
 }
 
+// WeakJWTSecret reports whether a set AUTH_JWT_SECRET is below
+// MinSecretBits. Unset is not weak: the server then generates a random one.
+// A set secret shorter than minJWTSecretLen is refused by Middleware when
+// AUTH_USERS is set; this catches what passes that floor, or keys only the
+// session cookies, and is still weak (32 digits estimate at 106 bits).
+func WeakJWTSecret(secret []byte) bool {
+	return len(secret) > 0 && EstimatedBits(string(secret)) < MinSecretBits
+}
+
 // WeakStaticTokens returns the 1-based positions in tokens of the entries
-// whose EstimatedBits is below MinStaticTokenBits. It returns positions, never
+// whose EstimatedBits is below MinSecretBits. It returns positions, never
 // the tokens, so the caller can name a weak token without logging it.
 func WeakStaticTokens(tokens []string) []int {
 	var weak []int
 	for i, t := range tokens {
-		if EstimatedBits(t) < MinStaticTokenBits {
+		if EstimatedBits(t) < MinSecretBits {
 			weak = append(weak, i+1)
 		}
 	}

@@ -69,7 +69,7 @@ internal/
   auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → none)
   auth/jwt.go                HS256 token mint/verify with sid (session id) claim
   auth/cookie.go             HMAC-signed session cookie mint/verify/parse (Flight arrow_flight_session_id)
-  auth/strength.go           Static-token strength estimate behind the startup WARN for weak AUTH_TOKENS / AUTH_READONLY_TOKENS
+  auth/strength.go           Secret strength estimate behind the startup WARN for weak AUTH_TOKENS / AUTH_READONLY_TOKENS / AUTH_JWT_SECRET
   ratelimit/                 auth.Throttle: per-principal limit after auth, failed-login limit per client × user name before the password check (bounded keyed buckets)
   session/manager.go         Pins one DuckDB connection per Flight session, idle reaper
   session/metrics.go         Per-manager instruments (active gauge, created/evicted counters)
@@ -545,7 +545,11 @@ All via environment variables. See README.md for the full table. Key ones:
 - A static token (`AUTH_TOKENS`, `AUTH_READONLY_TOKENS`) estimated below
   128 bits (`auth.EstimatedBits`) logs a WARN at startup naming the variable
   and the entry's position, never the token. A warning, not a refusal, so
-  running deployments keep booting
+  running deployments keep booting. A set `AUTH_JWT_SECRET` below 128 bits
+  warns the same way; below 32 bytes with `AUTH_USERS` it is refused
+  (`minJWTSecretLen`), since HS256 is guessable offline. Without `AUTH_USERS`
+  it keys only session cookies, whose forgery selects among the forger's own
+  sessions, so it is not refused there
 - `OIDC_ISSUER` needs `OIDC_AUDIENCE`; `S3_ENDPOINT` is TLS unless
   `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — per authenticated principal (default

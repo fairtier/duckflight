@@ -310,6 +310,7 @@ func run() error {
 			slog.Bool("read_only_sessions", cfg.ReadOnly != nil))
 		warnWeakStaticTokens("AUTH_TOKENS", authCfg.StaticTokens)
 		warnWeakStaticTokens("AUTH_READONLY_TOKENS", authCfg.ReadOnlyStaticTokens)
+		warnWeakJWTSecret(authCfg.JWTSecret)
 		if !tlsEnabled {
 			slog.Warn("auth is enabled but TLS is not; credentials and bearer tokens cross the network in cleartext")
 		}
@@ -522,7 +523,7 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 }
 
 // warnWeakStaticTokens logs one WARN per static token in the variable named
-// by name whose estimated strength is below auth.MinStaticTokenBits. It names
+// by name whose estimated strength is below auth.MinSecretBits. It names
 // the token by its position among the variable's non-empty entries and never
 // logs the token. A warning rather than a refusal: a deployment with a short
 // token keeps booting, and the operator learns to rotate it.
@@ -531,7 +532,23 @@ func warnWeakStaticTokens(name string, tokens []string) {
 		slog.Warn("static token is weak: bearer tokens are not throttled, so a short one may be guessable; "+
 			"replace it with a long random string (openssl rand -hex 32)",
 			slog.String("variable", name), slog.Int("position", pos), slog.Int("of", len(tokens)),
-			slog.Int("min_bits", auth.MinStaticTokenBits))
+			slog.Int("min_bits", auth.MinSecretBits))
+	}
+}
+
+// warnWeakJWTSecret logs a WARN when AUTH_JWT_SECRET is set but estimated
+// below auth.MinSecretBits, never the secret. Anyone holding one token it
+// signed can test guesses offline, without limit, and a recovered secret mints
+// tokens for any user and session id (and session cookies). Below 32 bytes
+// with AUTH_USERS set, auth.Middleware already refused to start; this warns
+// rather than refuses for what passes that floor, which is beyond offline
+// guessing unless it is a pattern the estimate cannot see either, and so that
+// a running deployment keeps booting.
+func warnWeakJWTSecret(secret []byte) {
+	if auth.WeakJWTSecret(secret) {
+		slog.Warn("AUTH_JWT_SECRET is weak: handshake tokens and session cookies signed with it can be "+
+			"brute-forced offline; replace it with a long random string (openssl rand -hex 32)",
+			slog.String("variable", "AUTH_JWT_SECRET"), slog.Int("min_bits", auth.MinSecretBits))
 	}
 }
 
