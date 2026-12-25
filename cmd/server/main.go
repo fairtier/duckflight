@@ -308,6 +308,8 @@ func run() error {
 	} else {
 		slog.Info("auth enabled", slog.String("backends", strings.Join(authCfg.Backends(), ",")),
 			slog.Bool("read_only_sessions", cfg.ReadOnly != nil))
+		warnWeakStaticTokens("AUTH_TOKENS", authCfg.StaticTokens)
+		warnWeakStaticTokens("AUTH_READONLY_TOKENS", authCfg.ReadOnlyStaticTokens)
 		if !tlsEnabled {
 			slog.Warn("auth is enabled but TLS is not; credentials and bearer tokens cross the network in cleartext")
 		}
@@ -517,6 +519,20 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: %q is not a duration", key, v)
 	}
 	return d, nil
+}
+
+// warnWeakStaticTokens logs one WARN per static token in the variable named
+// by name whose estimated strength is below auth.MinStaticTokenBits. It names
+// the token by its position among the variable's non-empty entries and never
+// logs the token. A warning rather than a refusal: a deployment with a short
+// token keeps booting, and the operator learns to rotate it.
+func warnWeakStaticTokens(name string, tokens []string) {
+	for _, pos := range auth.WeakStaticTokens(tokens) {
+		slog.Warn("static token is weak: bearer tokens are not throttled, so a short one can be guessed; "+
+			"replace it with a long random string (openssl rand -hex 32)",
+			slog.String("variable", name), slog.Int("position", pos), slog.Int("of", len(tokens)),
+			slog.Int("min_bits", auth.MinStaticTokenBits))
+	}
 }
 
 func parseCSV(v string) []string {
