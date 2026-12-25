@@ -166,3 +166,34 @@ func TestWarnWeakStaticTokens(t *testing.T) {
 		t.Errorf("strong token warned: %s", buf.String())
 	}
 }
+
+// TestWarnWeakJWTSecret: a weak secret is named, never printed; unset and
+// strong secrets log nothing.
+func TestWarnWeakJWTSecret(t *testing.T) {
+	// Swaps the global logger: do not make this test parallel.
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	weak := "12345678901234567890123456789012"
+	warnWeakJWTSecret([]byte(weak))
+	var rec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+		t.Fatalf("want one JSON record, got %q: %v", buf.String(), err)
+	}
+	if rec["level"] != "WARN" || rec["variable"] != "AUTH_JWT_SECRET" {
+		t.Errorf("unexpected record: %v", rec)
+	}
+	if strings.Contains(buf.String(), weak) {
+		t.Errorf("the secret was logged: %s", buf.String())
+	}
+
+	for _, s := range []string{"", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"} {
+		buf.Reset()
+		warnWeakJWTSecret([]byte(s))
+		if buf.Len() != 0 {
+			t.Errorf("secret of length %d warned: %s", len(s), buf.String())
+		}
+	}
+}

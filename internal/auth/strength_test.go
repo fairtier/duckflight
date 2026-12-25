@@ -29,7 +29,7 @@ func TestEstimatedBits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bits := EstimatedBits(tc.token)
-			if got := bits < MinStaticTokenBits; got != tc.weak {
+			if got := bits < MinSecretBits; got != tc.weak {
 				t.Errorf("EstimatedBits(%q) = %.1f; weak = %v, want %v", tc.token, bits, got, tc.weak)
 			}
 		})
@@ -49,5 +49,24 @@ func TestWeakStaticTokensPositions(t *testing.T) {
 	}
 	if got := WeakStaticTokens(nil); got != nil {
 		t.Errorf("WeakStaticTokens(nil) = %v, want none", got)
+	}
+}
+
+// TestWeakJWTSecret: unset is not weak (a random secret is generated), and
+// a secret that passes the 32-byte floor can still be weak.
+func TestWeakJWTSecret(t *testing.T) {
+	for _, tc := range []struct {
+		secret string
+		weak   bool
+	}{
+		{"", false},
+		{"dev", true},
+		{"12345678901234567890123456789012", true},
+		{"0123456789abcdef0123456789abcdef", false},
+		{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false},
+	} {
+		if got := WeakJWTSecret([]byte(tc.secret)); got != tc.weak {
+			t.Errorf("WeakJWTSecret(%q) = %v, want %v", tc.secret, got, tc.weak)
+		}
 	}
 }
