@@ -145,17 +145,23 @@ oidc:
   audience: ""  # required with issuer: the JWT `aud` must match
 
 # Rate limits (README "Rate limiting"). Unset (~) leaves the server's
-# default; 0 turns a limit off.
+# default. An rps of 0 turns that limit off; a burst of 0 means "the rps".
 rateLimit:
   # Per authenticated principal, after authentication (RATE_LIMIT_RPS/BURST).
-  # Server default 100 rps, burst 1000: a BI tool's refresh burst passes.
+  # Server default 100 rps, burst 1000: a BI tool's refresh burst passes. All
+  # clients of one credential share it.
   rps: ~
   burst: ~
-  # Failed password logins (Handshake), per user name, checked before the
-  # password is (RATE_LIMIT_AUTH_FAILURE_RPS/BURST). Server default 1 per
-  # second, burst 30. A password that logged in within the last hour is exempt.
+  # Failed password logins (Handshake), per client address and user name,
+  # checked before the password is (RATE_LIMIT_AUTH_FAILURE_RPS/BURST).
+  # Server default 1 per second, burst 30.
   authFailureRps: ~
   authFailureBurst: ~
+  # CIDRs or addresses of the reverse proxies in front of the server (the
+  # gateway or ingress pods). A login whose peer is one of them counts by the
+  # right-most x-forwarded-for address that is not. Unset, every client behind
+  # a proxy counts as the proxy, and a guesser locks that user out for all.
+  trustedProxies: []
 
 otel:
   endpoint: ""    # OTLP endpoint

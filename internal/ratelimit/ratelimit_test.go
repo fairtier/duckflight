@@ -3,10 +3,14 @@ package ratelimit
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -26,28 +30,42 @@ func newLimits(cfg Config, c *fakeClock) *Limits {
 	return l
 }
 
-// fail runs one wrong password for user and reports whether it was
-// admitted to the check at all.
-func fail(t *testing.T, l *Limits, user, password string) bool {
+// from is a request context from ip, forwarded for xff (none if empty).
+func from(ip string, xff ...string) context.Context {
+	ctx := peer.NewContext(context.Background(),
+		&peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 40000}})
+	if len(xff) > 0 {
+		md := metadata.MD{}
+		for _, v := range xff {
+			md.Append("x-forwarded-for", v)
+		}
+		ctx = metadata.NewIncomingContext(ctx, md)
+	}
+	return ctx
+}
+
+// fail runs one wrong password for account from ctx and reports whether it
+// was admitted to the check at all.
+func fail(t *testing.T, l *Limits, ctx context.Context, account string) bool {
 	t.Helper()
-	a, err := l.AdmitPassword(context.Background(), "user:"+user, user, password)
+	a, err := l.AdmitPassword(ctx, account)
 	if err != nil {
 		if !isExhausted(err) {
 			t.Fatalf("AdmitPassword: %v", err)
 		}
 		return false
 	}
-	a.Fail(context.Background())
+	a.Fail(ctx)
 	return true
 }
 
-// login runs one password login for alice.
-func login(l *Limits, password string) error {
-	a, err := l.AdmitPassword(context.Background(), "user:alice", "alice", password)
+// login runs one right password for alice from ctx.
+func login(l *Limits, ctx context.Context) error {
+	a, err := l.AdmitPassword(ctx, "user:alice")
 	if err != nil {
 		return err
 	}
-	a.Succeed(context.Background())
+	a.Succeed(ctx)
 	return nil
 }
 
@@ -57,7 +75,7 @@ func TestNewBothOffIsNil(t *testing.T) {
 	}
 	// A nil *Limits limits nothing.
 	var l *Limits
-	if err := login(l, "pw"); err != nil {
+	if err := login(l, from("192.0.2.1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Allow(context.Background(), "p"); err != nil {
@@ -65,32 +83,37 @@ func TestNewBothOffIsNil(t *testing.T) {
 	}
 }
 
-// TestAuthFailureLimit: a user name that keeps failing is refused before its
-// password is checked, once its burst is spent, and recovers at the rate.
+// TestAuthFailureLimit: a client that keeps failing for one user name is
+// refused before the password is checked once its burst is spent, a right
+// password included, and recovers at the rate.
 func TestAuthFailureLimit(t *testing.T) {
 	c := newClock()
 	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 5}, c)
+	ctx := from("192.0.2.1")
 	for i := range 5 {
-		if !fail(t, l, "alice", fmt.Sprintf("guess-%d", i)) {
+		if !fail(t, l, ctx, "user:alice") {
 			t.Fatalf("attempt %d refused within the burst", i)
 		}
 	}
-	if fail(t, l, "alice", "guess-5") {
+	if fail(t, l, ctx, "user:alice") {
 		t.Fatal("attempt past the burst was admitted")
 	}
-	// A correct guess now is refused unchecked too: that is the throttle.
-	if err := login(l, "right"); !isExhausted(err) {
-		t.Fatalf("unknown password for a throttled user: %v, want ResourceExhausted", err)
+	// The right password is refused unchecked too: anything else would tell
+	// a guesser which guess was right.
+	if err := login(l, ctx); !isExhausted(err) {
+		t.Fatalf("right password past the limit: %v, want ResourceExhausted", err)
 	}
-	// Another user is unaffected.
-	if !fail(t, l, "bob", "guess") {
-		t.Fatal("other user refused")
+	if !fail(t, l, ctx, "user:bob") {
+		t.Fatal("same client, other user refused")
+	}
+	if err := login(l, from("192.0.2.2")); err != nil {
+		t.Fatalf("same user, other client refused: %v", err)
 	}
 	c.advance(time.Second)
-	if !fail(t, l, "alice", "guess-6") {
+	if !fail(t, l, ctx, "user:alice") {
 		t.Fatal("no recovery after a second")
 	}
-	if fail(t, l, "alice", "guess-7") {
+	if fail(t, l, ctx, "user:alice") {
 		t.Fatal("recovered more than the rate")
 	}
 }
@@ -99,52 +122,86 @@ func TestAuthFailureLimit(t *testing.T) {
 func TestSuccessCostsNoFailureBudget(t *testing.T) {
 	c := newClock()
 	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 2}, c)
+	ctx := from("192.0.2.1")
 	for i := range 100 {
-		c.advance(2 * knownTTL) // never known: every login is charged
-		if err := login(l, "pw"); err != nil {
+		if err := login(l, ctx); err != nil {
 			t.Fatalf("login %d: %v", i, err)
 		}
 	}
-	if !fail(t, l, "alice", "bad-1") || !fail(t, l, "alice", "bad-2") {
-		t.Fatal("failure budget spent by successes")
+	for i := range 2 {
+		if !fail(t, l, ctx, "user:alice") {
+			t.Fatalf("failure %d refused: budget spent by successes", i)
+		}
 	}
 }
 
-// TestGuessingDoesNotLockOutTheUser: someone guessing alice's password does
-// not stop alice, who logged in before, from logging in again.
-func TestGuessingDoesNotLockOutTheUser(t *testing.T) {
+// TestTrustedProxy: behind a trusted proxy each forwarded client has its own
+// budget, so one client guessing alice's password does not lock alice out
+// at another; behind an untrusted one they all share the proxy's.
+func TestTrustedProxy(t *testing.T) {
 	c := newClock()
-	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 5}, c)
-	if err := login(l, "pw"); err != nil {
+	proxies, err := ParsePrefixes("10.42.0.0/16")
+	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 1000 {
-		fail(t, l, "alice", fmt.Sprintf("bad-%d", i))
+	l := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 3, TrustedProxies: proxies}, c)
+	attacker := from("10.42.0.9", "203.0.113.66")
+	for range 10 {
+		fail(t, l, attacker, "user:alice")
 	}
-	for i := range 50 {
-		if err := login(l, "pw"); err != nil {
-			t.Fatalf("known password refused during the guessing (%d): %v", i, err)
+	if err := login(l, attacker); !isExhausted(err) {
+		t.Fatalf("attacker: %v, want ResourceExhausted", err)
+	}
+	// A spoofed left-hand entry does not move the attacker to a new budget.
+	if err := login(l, from("10.42.0.9", "198.51.100.1, 203.0.113.66")); !isExhausted(err) {
+		t.Fatalf("spoofed x-forwarded-for gave a new budget: %v", err)
+	}
+	if err := login(l, from("10.42.0.9", "198.51.100.7")); err != nil {
+		t.Fatalf("other client behind the proxy: %v", err)
+	}
+
+	// The same proxy, untrusted: one budget for everyone behind it.
+	u := newLimits(Config{AuthFailureRPS: 1, AuthFailureBurst: 3}, c)
+	for range 10 {
+		fail(t, u, from("10.42.0.9", "203.0.113.66"), "user:alice")
+	}
+	if err := login(u, from("10.42.0.9", "198.51.100.7")); !isExhausted(err) {
+		t.Fatalf("untrusted proxy: %v, want one shared budget", err)
+	}
+}
+
+func TestClientKey(t *testing.T) {
+	proxies, err := ParsePrefixes("10.42.0.0/16, 10.0.0.7, fd00::/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := New(Config{AuthFailureRPS: 1, TrustedProxies: proxies})
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want string
+	}{
+		{"direct v4", from("192.0.2.7"), "192.0.2.7"},
+		{"mapped v4", from("::ffff:192.0.2.7"), "192.0.2.7"},
+		{"v6 by /64", from("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64"},
+		{"untrusted peer ignores xff", from("192.0.2.7", "198.51.100.1"), "192.0.2.7"},
+		{"trusted peer, one hop", from("10.42.3.4", "198.51.100.1"), "198.51.100.1"},
+		{"two trusted hops", from("10.0.0.7", "198.51.100.1, 10.42.3.4"), "198.51.100.1"},
+		{"split across headers", from("10.42.3.4", "6.6.6.6", "198.51.100.1"), "198.51.100.1"},
+		{"spoofed left entry", from("10.42.3.4", "6.6.6.6, 198.51.100.1"), "198.51.100.1"},
+		{"garbage stops the walk", from("10.42.3.4", "198.51.100.1, junk"), "10.42.3.4"},
+		{"trusted peer without xff", from("10.42.3.4"), "10.42.3.4"},
+		{"v6 behind trusted v6 proxy", from("fd00::1", "2001:db8:9:9::1"), "2001:db8:9:9::/64"},
+	} {
+		if got := l.clientKey(tc.ctx); got != tc.want {
+			t.Errorf("%s: clientKey = %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	// It stays known for knownTTL after its last success, not its first.
-	c.advance(knownTTL - time.Minute)
-	if err := login(l, "pw"); err != nil {
-		t.Fatal(err)
+	if _, err := ParsePrefixes("10.0.0.0/8,proxy"); err == nil {
+		t.Error("ParsePrefixes accepted a host name")
 	}
-	c.advance(knownTTL - time.Minute)
-	for i := range 1000 {
-		fail(t, l, "alice", fmt.Sprintf("bad-again-%d", i))
-	}
-	if err := login(l, "pw"); err != nil {
-		t.Fatalf("known password refused after a refresh: %v", err)
-	}
-	// Expired, it waits for the user name to recover like any guess.
-	c.advance(knownTTL)
-	for i := range 1000 {
-		fail(t, l, "alice", fmt.Sprintf("bad-late-%d", i))
-	}
-	if err := login(l, "pw"); !isExhausted(err) {
-		t.Fatalf("expired password: %v, want ResourceExhausted", err)
+	if p, _ := ParsePrefixes("10.1.2.3/8"); p[0] != netip.MustParsePrefix("10.0.0.0/8") {
+		t.Errorf("prefix not masked: %v", p)
 	}
 }
 
@@ -195,16 +252,5 @@ func TestKeysBounded(t *testing.T) {
 	}
 	if n := k.size(); n != 1 {
 		t.Fatalf("size after sweep = %d, want 1", n)
-	}
-
-	s := newKnownSet(time.Hour, 3)
-	for i := range 10 {
-		s.add([32]byte{byte(i)}, c.now())
-	}
-	if len(s.seen) > 3 {
-		t.Fatalf("known set holds %d, want <= 3", len(s.seen))
-	}
-	if !s.has([32]byte{9}, c.now()) {
-		t.Fatal("latest entry missing")
 	}
 }

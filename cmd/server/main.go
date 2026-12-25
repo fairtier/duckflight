@@ -433,6 +433,9 @@ func rateLimitsFromEnv() (*ratelimit.Limits, error) {
 	if cfg.AuthFailureBurst, err = envInt("RATE_LIMIT_AUTH_FAILURE_BURST", ratelimit.DefaultAuthFailureBurst); err != nil {
 		return nil, err
 	}
+	if cfg.TrustedProxies, err = ratelimit.ParsePrefixes(os.Getenv("RATE_LIMIT_TRUSTED_PROXIES")); err != nil {
+		return nil, fmt.Errorf("RATE_LIMIT_TRUSTED_PROXIES: %w", err)
+	}
 	for name, v := range map[string]float64{
 		"RATE_LIMIT_RPS": cfg.PrincipalRPS, "RATE_LIMIT_AUTH_FAILURE_RPS": cfg.AuthFailureRPS,
 	} {
@@ -442,7 +445,8 @@ func rateLimitsFromEnv() (*ratelimit.Limits, error) {
 	}
 	slog.Info("rate limits",
 		slog.Float64("principal_rps", cfg.PrincipalRPS), slog.Int("principal_burst", cfg.PrincipalBurst),
-		slog.Float64("auth_failure_rps", cfg.AuthFailureRPS), slog.Int("auth_failure_burst", cfg.AuthFailureBurst))
+		slog.Float64("auth_failure_rps", cfg.AuthFailureRPS), slog.Int("auth_failure_burst", cfg.AuthFailureBurst),
+		slog.Int("trusted_proxies", len(cfg.TrustedProxies)))
 	return ratelimit.New(cfg), nil
 }
 

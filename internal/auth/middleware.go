@@ -150,8 +150,8 @@ type Config struct {
 	// (AUTH_READONLY_USERS). Decided per request from the token's subject,
 	// so changing the list affects tokens already issued.
 	ReadOnlyUsers []string
-	// Throttle, if non-nil, limits failed password logins per user name
-	// before the password is checked, and requests per principal after
+	// Throttle, if non-nil, limits failed password logins per client and user
+	// name before the password is checked, and requests per principal after
 	// authentication.
 	Throttle Throttle
 }
@@ -164,7 +164,7 @@ type Throttle interface {
 	// AdmitPassword runs before a Handshake's password is checked. account
 	// is the key failures are counted under. An error refuses the login
 	// unchecked.
-	AdmitPassword(ctx context.Context, account, username, password string) (Attempt, error)
+	AdmitPassword(ctx context.Context, account string) (Attempt, error)
 	// Allow is the per-principal limit, after authentication succeeded. An
 	// error refuses the request.
 	Allow(ctx context.Context, principal string) error
@@ -467,7 +467,7 @@ func (v *validator) checkPassword(ctx context.Context, username, password string
 	if _, ok := v.users[username]; ok {
 		account = "user:" + username
 	}
-	att, err := v.throttle.AdmitPassword(ctx, account, username, password)
+	att, err := v.throttle.AdmitPassword(ctx, account)
 	if err != nil {
 		return "", err
 	}

@@ -68,7 +68,7 @@ internal/
   auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → none)
   auth/jwt.go                HS256 token mint/verify with sid (session id) claim
   auth/cookie.go             HMAC-signed session cookie mint/verify/parse (Flight arrow_flight_session_id)
-  ratelimit/                 auth.Throttle: per-principal limit after auth, failed-login limit per user name before the password check (bounded keyed buckets)
+  ratelimit/                 auth.Throttle: per-principal limit after auth, failed-login limit per client × user name before the password check (bounded keyed buckets)
   session/manager.go         Pins one DuckDB connection per Flight session, idle reaper
   session/metrics.go         Per-manager instruments (active gauge, created/evicted counters)
   server/
@@ -389,19 +389,24 @@ limits now need what only auth knows. The per-principal limit
 (`RATE_LIMIT_RPS`/`BURST`) runs after a credential succeeded, keyed by user
 (`user:<name>`, Handshake and issued tokens alike), OIDC subject or static-token
 digest (all static tokens share the subject `static`). The failed-login limit
-(`RATE_LIMIT_AUTH_FAILURE_*`) covers Basic Handshakes only and is keyed by
-configured user name (unknown names share one key): a check takes a token
-before it runs and a success refunds it, so only wrong passwords spend it, and
-an exhausted name is refused *before* the password is checked. A user name and
-password that succeeded in the last hour skip it, so guessing does not lock the
-user out. **Never key a limit by peer address**: a workspace's DuckFlight sits
-behind Traefik, every external client has Traefik's address, and a per-address
-bucket was the global lockout again (the first version of this fix did that).
-Bearer tokens are not limited before the check because they can't be guessed;
-rejecting junk is cheap and keyfunc limits JWKS refreshes on an unknown `kid` to
-one per 5 minutes. The buckets are hand-rolled, not `x/time/rate`, because
-`Reservation.Cancel` restores nothing once its time has passed, which is always
-the case after a check. Tables are capped at 10,000 keys (`TestKeysBounded`).
+(`RATE_LIMIT_AUTH_FAILURE_*`) covers Basic Handshakes only, keyed by client
+address × configured user name (unknown names share one key): a check takes a
+token before it runs and a success refunds it, so only wrong passwords spend
+it, and an exhausted key is refused *before* the password is checked. Two
+designs were tried in review and dropped. **A key of peer address alone** was
+the global lockout again, because a workspace's DuckFlight sits behind Traefik
+and every external client has Traefik's address. **Exempting a password that
+had logged in recently** answered guesses at full speed (refused if wrong,
+accepted if right): nothing the submitted password decides may exempt it. The
+client address is the TCP peer, or behind `RATE_LIMIT_TRUSTED_PROXIES` the
+right-most `x-forwarded-for` hop that is not a trusted proxy; unset, it is the
+proxy's, and a guesser can lock a user's Basic logins out for everyone behind
+it. Bearer tokens are not limited before the check because they can't be
+guessed; rejecting junk is cheap and keyfunc limits JWKS refreshes on an
+unknown `kid` to one per 5 minutes. The buckets are hand-rolled, not
+`x/time/rate`, because `Reservation.Cancel` restores nothing once its time has
+passed, which is always the case after a check (`TestKeysBounded` pins the
+bounds).
 
 **Startup waits for other services** (`cmd/server/wait.go`). The engine needs
 the catalog and its token endpoint to start, and `OIDC_ISSUER` if set. The
@@ -539,8 +544,9 @@ All via environment variables. See README.md for the full table. Key ones:
   `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — per authenticated principal (default
   100/s, burst 1000); `RATE_LIMIT_AUTH_FAILURE_RPS`, `_BURST` — failed
-  password logins per user name (default 1/s, burst 30). 0 turns one off
-  (README "Rate limiting")
+  password logins per client and user name (default 1/s, burst 30),
+  `RATE_LIMIT_TRUSTED_PROXIES` — whose `x-forwarded-for` counts. An rps of 0
+  turns a limit off (README "Rate limiting")
 - `LOG_LEVEL` — slog level (DEBUG, INFO, WARN, ERROR)
 - `RECONCILE_SQL_PATH` — operator-managed SQL file (typically a mounted
   Secret), executed instance-wide at startup and re-executed on content

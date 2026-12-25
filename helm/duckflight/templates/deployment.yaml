@@ -262,6 +262,10 @@ spec:
             - name: RATE_LIMIT_AUTH_FAILURE_BURST
               value: {{ int .Values.rateLimit.authFailureBurst | quote }}
             {{- end }}
+            {{- with .Values.rateLimit.trustedProxies }}
+            - name: RATE_LIMIT_TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.otel.endpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otel.endpoint | quote }}

@@ -145,18 +145,23 @@ func TestFailedAuthLimit(t *testing.T) {
 	require.NoError(t, call(cl, "Bearer "+goodToken), "a bearer token")
 }
 
-// TestKnownPasswordWorksWhileGuessed: alice, who logged in before, logs in
-// again while someone guesses her password, and her new token works.
-func TestKnownPasswordWorksWhileGuessed(t *testing.T) {
-	cl := startServer(t, ratelimit.Config{AuthFailureRPS: 0.001, AuthFailureBurst: 3}, false)
-	_, err := login(cl, "alice", "secret123")
+// TestGuessingBehindTrustedProxy: with the proxy trusted, one forwarded
+// client guessing alice's password is refused, and alice, logging in through
+// the same proxy from elsewhere, is not.
+func TestGuessingBehindTrustedProxy(t *testing.T) {
+	proxies, err := ratelimit.ParsePrefixes("127.0.0.1")
 	require.NoError(t, err)
-	for i := range 10 {
-		_, _ = login(cl, "alice", fmt.Sprintf("wrong-%d", i))
+	cl := startServer(t, ratelimit.Config{AuthFailureRPS: 0.001, AuthFailureBurst: 3, TrustedProxies: proxies}, false)
+	loginFrom := func(client, password string) error {
+		ctx := metadata.AppendToOutgoingContext(context.Background(), "x-forwarded-for", client)
+		_, err := cl.Client.AuthenticateBasicToken(ctx, "alice", password)
+		return err
 	}
-	authz, err := login(cl, "alice", "secret123")
-	require.NoError(t, err, "known password refused while guessed")
-	require.NoError(t, call(cl, authz))
+	for i := range 3 {
+		require.Equal(t, codes.Unauthenticated, status.Code(loginFrom("203.0.113.66", fmt.Sprintf("wrong-%d", i))))
+	}
+	require.Equal(t, codes.ResourceExhausted, status.Code(loginFrom("203.0.113.66", "secret123")), "the guesser")
+	require.NoError(t, loginFrom("198.51.100.7", "secret123"), "alice from elsewhere")
 }
 
 // TestPrincipalLimit: an authenticated principal past its burst gets

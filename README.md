@@ -115,8 +115,9 @@ All configuration is via environment variables:
 | `AUTH_DISABLED`         | `false`         | `true`/`1` to run **without authentication**: every network peer runs any SQL. Without it the server refuses to start unless `AUTH_TOKENS`, `AUTH_USERS`, `AUTH_READONLY_TOKENS` or `OIDC_ISSUER` gives it a credential to check. Exclusive with all of them |
 | `RATE_LIMIT_RPS`        | `100`           | Requests per second **per authenticated principal**, checked after authentication (0 = off). See [Rate limiting](#rate-limiting) |
 | `RATE_LIMIT_BURST`      | `1000`          | Burst of the per-principal limit (0 = the RPS value)                                                                   |
-| `RATE_LIMIT_AUTH_FAILURE_RPS`   | `1`     | Failed password logins (Handshake) per second **per user name**, checked before the password is (0 = off)             |
-| `RATE_LIMIT_AUTH_FAILURE_BURST` | `30`    | Burst of the failed-authentication limit (0 = the RPS value)                                                           |
+| `RATE_LIMIT_AUTH_FAILURE_RPS`   | `1`     | Failed password logins (Handshake) per second **per client address and user name**, checked before the password is (0 = off) |
+| `RATE_LIMIT_AUTH_FAILURE_BURST` | `30`    | Burst of the failed-login limit (0 = the RPS value)                                                                    |
+| `RATE_LIMIT_TRUSTED_PROXIES`    |         | Comma-separated CIDRs/addresses of reverse proxies; a login from one counts by the right-most `x-forwarded-for` address that is not one |
 | `TLS_CERT`              |                 | Path to TLS certificate file (PEM). Must be set together with `TLS_KEY`                                                |
 | `TLS_KEY`               |                 | Path to TLS private key file (PEM). Must be set together with `TLS_CERT`                                               |
 | `TLS_CA`                |                 | Path to CA cert for client verification (mTLS)                                                                         |
@@ -224,12 +225,9 @@ multi-replica deployments so a cookie minted by one pod verifies on another.
 ### Rate limiting
 
 Two limits, both on by default, both answered with `ResourceExhausted`. There is
-no global limit and no limit per client address. One bucket shared by everybody,
-in front of authentication, lets a client without any credential spend it and
-lock every real user out. A bucket per address is the same thing behind a
-reverse proxy (the chart's GRPCRoute through a gateway, a workspace's ingress),
-where every client has the proxy's address; and no forwarding header can be
-trusted without knowing the proxy.
+no global limit: one bucket shared by everybody, in front of authentication,
+lets a client without any credential spend it and lock every real user out, and
+a BI tool's burst did the same to everyone else by accident.
 
 - **Per principal, after authentication** (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`,
   default 100 per second, burst 1000). A principal is a user of `AUTH_USERS`
@@ -240,19 +238,25 @@ trusted without knowing the proxy.
   budget: give a service that fans many users out over one token a rate to
   match, or 0. With `AUTH_DISABLED` every request is one principal, so this is
   a global limit there.
-- **Failed password logins, per user name** (`RATE_LIMIT_AUTH_FAILURE_RPS`,
-  `RATE_LIMIT_AUTH_FAILURE_BURST`, default 1 per second, burst 30). A Handshake
-  with `Basic` credentials takes a token from its user name's bucket before the
-  password is checked and gives it back when the password is right, so only
-  wrong passwords spend it. Once a user name is out, its logins are refused
-  unchecked: that is the brute-force throttle, from any number of addresses. A
-  user name and password that logged in within the last hour skip the check, so
-  someone guessing a user's password does not lock that user out; a password
-  the server has not seen succeed since it started waits for the user name to
-  recover. Names that are not in `AUTH_USERS` share one bucket, which keeps the
-  table bounded; once a guesser has spent it, a login with an unknown name
-  answers `ResourceExhausted` where a known name with budget left answers
-  `Unauthenticated`, which tells user names apart.
+- **Failed password logins, per client address and user name**
+  (`RATE_LIMIT_AUTH_FAILURE_RPS`, `RATE_LIMIT_AUTH_FAILURE_BURST`, default 1 per
+  second, burst 30). A Handshake with `Basic` credentials takes a token from
+  its bucket before the password is checked and gives it back when the password
+  is right, so only wrong passwords spend it. Once a bucket is out, its logins
+  are refused unchecked, a right password included, since anything else would
+  tell a guesser which guess was right. Names that are not in `AUTH_USERS`
+  share one name per address, which keeps the table bounded; once a guesser
+  has spent it, an unknown name answers `ResourceExhausted` where a known one
+  with budget left answers `Unauthenticated`, which tells user names apart.
+
+The client address is the TCP peer (an IPv6 address by its /64). Behind a
+reverse proxy that is the proxy's, for every client, and then one client
+guessing a user's password locks that user's logins out for everyone until it
+stops. `RATE_LIMIT_TRUSTED_PROXIES` (comma-separated CIDRs or addresses) names
+the proxies: a request from one of them counts by the right-most
+`x-forwarded-for` address that is not one, which is the one the outermost
+trusted proxy saw. Entries left of it are whatever the client sent and are never
+used. List only proxies that append to the header (Traefik and Envoy do).
 
 Bearer tokens are not limited before they are checked. They can't be guessed
 (static tokens are compared whole, JWTs are signed with `AUTH_JWT_SECRET` or the
@@ -260,8 +264,8 @@ IdP's key), so refusing them unchecked would throttle no brute force and only
 let a flood of junk refuse real users. Rejecting junk costs a header parse, a
 hash and at most one signature check, and keyfunc refreshes the JWKS for an
 unknown key id at most once in 5 minutes. `AUTH_TOKENS` values must therefore
-be long random strings. The principal and known-password tables hold at most
-10,000 entries; idle principals are dropped, and principals that do not fit
+be long random strings. The principal table holds at most 10,000 entries and
+the failed-login table 100,000; idle ones are dropped, and keys that do not fit
 share one bucket.
 
 Health RPCs are exempt from both limits, as from authentication: shedding a
