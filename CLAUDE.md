@@ -430,7 +430,7 @@ makes the outage longer.
 | `github.com/apache/arrow-go/v18`              | v18.9.0 | Arrow types, Flight SQL server framework |
 | `github.com/duckdb/duckdb-go/v2`              | v2.20001.0 | DuckDB driver with Arrow interface (DuckDB 2.0.1) |
 | `github.com/prometheus/client_golang`         | v1.25.0 | Prometheus metrics                       |
-| `google.golang.org/grpc`                      | v1.85.1 | gRPC framework                           |
+| `google.golang.org/grpc`                      | v1.86.0 | gRPC framework                           |
 | `github.com/apache/arrow-adbc/go/adbc`        | v1.12.0 | ADBC driver (used in tests)              |
 | `github.com/testcontainers/testcontainers-go` | v0.45.0 | Docker containers for integration tests  |
 
