@@ -16,8 +16,9 @@ export CGO_LDFLAGS="$(internal/duckdblink/link.sh "$HOME/.cache/duckflight-link"
 # Build (CGO required, gcc must be available)
 go build -tags="duckdb_arrow duckdb_use_static_lib" -o duckflight ./cmd/server
 
-# Unit + protocol tests
-go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 ./internal/...
+# Unit + protocol tests: every package but ./test/ (CI's Test job)
+go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 \
+  $(go list -tags="duckdb_arrow duckdb_use_static_lib" ./... | grep -Ev '^github.com/fairtier/duckflight/test(/|$)')
 
 # Integration tests: Iceberg lake in testcontainers (requires Docker)
 go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 -timeout=10m ./test/...
@@ -68,6 +69,7 @@ internal/
   auth/middleware.go         Bearer token flight.ServerMiddleware (own header parsing, not arrow-go's); resolves the sid (JWT claim → cookie → none)
   auth/jwt.go                HS256 token mint/verify with sid (session id) claim
   auth/cookie.go             HMAC-signed session cookie mint/verify/parse (Flight arrow_flight_session_id)
+  auth/strength.go           Static-token strength estimate behind the startup WARN for weak AUTH_TOKENS / AUTH_READONLY_TOKENS
   ratelimit/                 auth.Throttle: per-principal limit after auth, failed-login limit per client × user name before the password check (bounded keyed buckets)
   session/manager.go         Pins one DuckDB connection per Flight session, idle reaper
   session/metrics.go         Per-manager instruments (active gauge, created/evicted counters)
@@ -540,6 +542,10 @@ All via environment variables. See README.md for the full table. Key ones:
 - `AUTH_TOKENS` — comma-separated bearer tokens. With no auth backend at all
   the server refuses to start; `AUTH_DISABLED=true` is the only way to run
   open, and the read-only header still works there (`auth.anonymousMiddleware`)
+- A static token (`AUTH_TOKENS`, `AUTH_READONLY_TOKENS`) estimated below
+  128 bits (`auth.EstimatedBits`) logs a WARN at startup naming the variable
+  and the entry's position, never the token. A warning, not a refusal, so
+  running deployments keep booting
 - `OIDC_ISSUER` needs `OIDC_AUDIENCE`; `S3_ENDPOINT` is TLS unless
   `S3_USE_SSL=false` or an `http://` scheme says otherwise (`config.ParseS3Endpoint`)
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST` — per authenticated principal (default

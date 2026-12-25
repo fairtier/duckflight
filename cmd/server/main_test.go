@@ -3,6 +3,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -126,5 +129,40 @@ func TestRateLimitsFromEnv(t *testing.T) {
 	t.Setenv("RATE_LIMIT_TRUSTED_PROXIES", "10.42.0.0/16,traefik")
 	if _, err := rateLimitsFromEnv(); err == nil {
 		t.Error("a host name in RATE_LIMIT_TRUSTED_PROXIES accepted")
+	}
+}
+
+// TestWarnWeakStaticTokens: one WARN per weak token, naming the variable and
+// the position, and never the token itself.
+func TestWarnWeakStaticTokens(t *testing.T) {
+	// Swaps the global logger: do not make this test parallel.
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	weak := "weak-secret-value"
+	strong := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	warnWeakStaticTokens("AUTH_TOKENS", []string{strong, weak})
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("got %d log lines, want 1: %s", len(lines), buf.String())
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec["level"] != "WARN" || rec["variable"] != "AUTH_TOKENS" || rec["position"] != float64(2) || rec["of"] != float64(2) {
+		t.Errorf("unexpected record: %v", rec)
+	}
+	if strings.Contains(buf.String(), weak) || strings.Contains(buf.String(), strong) {
+		t.Errorf("a token was logged: %s", buf.String())
+	}
+
+	buf.Reset()
+	warnWeakStaticTokens("AUTH_READONLY_TOKENS", []string{strong})
+	if buf.Len() != 0 {
+		t.Errorf("strong token warned: %s", buf.String())
 	}
 }

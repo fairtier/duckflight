@@ -48,8 +48,13 @@ jobs:
           flags="$(internal/duckdblink/link.sh "$RUNNER_TEMP/duckdb-link")"
           echo "CGO_LDFLAGS=$flags" >> "$GITHUB_ENV"
 
+      # Every package but ./test/ (the Integration and SQLAlchemy jobs'):
+      # ./internal/... alone left cmd/server's tests unrun.
       - name: Run tests
-        run: go test -tags="duckdb_arrow duckdb_use_static_lib" -race -count=1 ./internal/...
+        run: |
+          T="duckdb_arrow duckdb_use_static_lib"
+          pkgs="$(go list -tags="$T" ./... | grep -Ev '^github.com/fairtier/duckflight/test(/|$)')"
+          go test -tags="$T" -race -count=1 $pkgs
 
   integration:
     name: Integration

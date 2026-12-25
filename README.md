@@ -188,6 +188,19 @@ jdbc:arrow-flight-sql://localhost:31337/?token=my_token
 
 OIDC tokens and read-only tokens work the same way in both.
 
+Static tokens (`AUTH_TOKENS`, `AUTH_READONLY_TOKENS`) must be long random
+strings, because a bearer token is not throttled before it is checked (see
+[Rate limiting](#rate-limiting)). Generate one with `openssl rand -hex 32`. At
+startup the server logs a `WARN` for every static token whose estimated
+strength is below 128 bits, naming the variable and the token's position
+among its non-empty entries (`"variable":"AUTH_TOKENS","position":2,"of":3`),
+never the token. It still starts: rotate the token. The estimate is
+length × log2(alphabet), with an alphabet of 16 for a token of hex digits only
+and otherwise the character classes present (lower case 26, upper case 26,
+digits 10, anything else 33). So 32 hex characters or 24 of base64 pass, and
+`my_token` or `Password123!` warn. It is what a random string of that shape
+would hold, so no warning does not prove a token random: a long word passes.
+
 Over JDBC, with any login, the driver (20.0.0) ignores `commit()` and
 `rollback()`, so with autocommit off every statement still commits at once.
 
