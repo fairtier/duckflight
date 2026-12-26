@@ -107,6 +107,23 @@ type ReadOnlyConfig struct {
 	// Iceberg catalog endpoint is always added to it, and the OAuth2 token
 	// URI, if set, to allowed_paths as that exact URL.
 	AllowedDirectories []string
+	// IcebergClientID and IcebergClientSecret are the read-only instance's
+	// own catalog client, so that the catalog, and not only DuckDB, refuses
+	// its writes: give it a principal the catalog lets read and nothing else.
+	// Empty means the main instance's client (Config.IcebergClientID), as
+	// before. Both or neither; the token endpoint is the main one.
+	IcebergClientID     string
+	IcebergClientSecret string
+}
+
+// CatalogClient is the OAuth2 client an instance signs in to the Iceberg
+// catalog with: the read-only instance's own when it has one, otherwise the
+// main instance's.
+func (c *Config) CatalogClient(readOnly bool) (id, secret string) {
+	if readOnly && c.ReadOnly != nil && c.ReadOnly.IcebergClientID != "" {
+		return c.ReadOnly.IcebergClientID, c.ReadOnly.IcebergClientSecret
+	}
+	return c.IcebergClientID, c.IcebergClientSecret
 }
 
 // DefaultConfig returns a Config with sensible defaults for development.

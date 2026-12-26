@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fairtier/duckflight/internal/config"
 )
 
 // clearSecretEnv makes every secret setting unset for one test.
@@ -90,5 +92,67 @@ func TestLoadSecretsEmptyVariableIsUnset(t *testing.T) {
 	got, err := loadSecrets()
 	if err != nil || got["AUTH_TOKENS"] != "v" {
 		t.Fatalf("got %q, %v", got["AUTH_TOKENS"], err)
+	}
+}
+
+func TestSetReadOnlyCatalogClient(t *testing.T) {
+	ro := func() *config.Config {
+		return &config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{}}
+	}
+	both := map[string]string{"READ_ONLY_ICEBERG_CLIENT_ID": "id", "READ_ONLY_ICEBERG_CLIENT_SECRET": "s"}
+
+	cfg := ro()
+	if err := setReadOnlyCatalogClient(cfg, both); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReadOnly.IcebergClientID != "id" || cfg.ReadOnly.IcebergClientSecret != "s" {
+		t.Fatalf("read-only client not set: %+v", cfg.ReadOnly)
+	}
+
+	cfg = ro()
+	if err := setReadOnlyCatalogClient(cfg, map[string]string{}); err != nil || cfg.ReadOnly.IcebergClientID != "" {
+		t.Fatalf("neither set: err=%v, client %q", err, cfg.ReadOnly.IcebergClientID)
+	}
+
+	for name, tc := range map[string]struct {
+		cfg     *config.Config
+		secrets map[string]string
+		want    string
+	}{
+		"id only":      {ro(), map[string]string{"READ_ONLY_ICEBERG_CLIENT_ID": "id"}, "set together"},
+		"secret only":  {ro(), map[string]string{"READ_ONLY_ICEBERG_CLIENT_SECRET": "s"}, "set together"},
+		"no read-only": {&config.Config{IcebergEndpoint: "http://c/catalog"}, both, "read-only sessions are off"},
+		"no catalog":   {&config.Config{ReadOnly: &config.ReadOnlyConfig{}}, both, "ICEBERG_ENDPOINT"},
+	} {
+		err := setReadOnlyCatalogClient(tc.cfg, tc.secrets)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// The read-only client is a credential: read from a file, and gone from the
+// environment afterwards.
+func TestLoadSecretsReadOnlyCatalogClient(t *testing.T) {
+	clearSecretEnv(t)
+	dir := t.TempDir()
+	for name, v := range map[string]string{"READ_ONLY_ICEBERG_CLIENT_ID": "ro-id", "READ_ONLY_ICEBERG_CLIENT_SECRET": "ro-secret"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(name+"_FILE", p)
+	}
+	got, err := loadSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["READ_ONLY_ICEBERG_CLIENT_ID"] != "ro-id" || got["READ_ONLY_ICEBERG_CLIENT_SECRET"] != "ro-secret" {
+		t.Fatalf("read-only client = %q/%q", got["READ_ONLY_ICEBERG_CLIENT_ID"], got["READ_ONLY_ICEBERG_CLIENT_SECRET"])
+	}
+	// A missing file of a catalog credential is an error, as for the main client.
+	t.Setenv("READ_ONLY_ICEBERG_CLIENT_ID_FILE", filepath.Join(dir, "absent"))
+	if _, err := loadSecrets(); err == nil {
+		t.Fatal("missing READ_ONLY_ICEBERG_CLIENT_ID_FILE accepted")
 	}
 }

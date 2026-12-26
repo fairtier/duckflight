@@ -126,6 +126,14 @@ spec:
             - name: ICEBERG_CLIENT_SECRET_FILE
               value: /etc/duckflight/secrets/iceberg/client-secret
             {{- end }}
+            {{- if .Values.readOnly.icebergSecret }}
+            # The read-only instance's own catalog client: the server refuses
+            # to start without read-only sessions, or with a key missing.
+            - name: READ_ONLY_ICEBERG_CLIENT_ID_FILE
+              value: /etc/duckflight/secrets/readonly-iceberg/client-id
+            - name: READ_ONLY_ICEBERG_CLIENT_SECRET_FILE
+              value: /etc/duckflight/secrets/readonly-iceberg/client-secret
+            {{- end }}
             {{- if .Values.s3.endpoint }}
             - name: S3_ENDPOINT
               value: {{ .Values.s3.endpoint | quote }}
@@ -290,12 +298,17 @@ spec:
               value: "/etc/tls/ca/ca.crt"
             {{- end }}
             {{- end }}
-          {{- $secretMounts := or .Values.iceberg.existingSecret .Values.s3.existingSecret .Values.auth.existingSecret .Values.auth.readOnlyTokensSecret.name }}
+          {{- $secretMounts := or .Values.iceberg.existingSecret .Values.s3.existingSecret .Values.auth.existingSecret .Values.auth.readOnlyTokensSecret.name .Values.readOnly.icebergSecret }}
           {{- if or $secretMounts .Values.tls.enabled .Values.extensions.image .Values.reconcileSql.existingSecret .Values.tempDir.path }}
           volumeMounts:
             {{- if .Values.iceberg.existingSecret }}
             - name: iceberg-credentials
               mountPath: /etc/duckflight/secrets/iceberg
+              readOnly: true
+            {{- end }}
+            {{- if .Values.readOnly.icebergSecret }}
+            - name: readonly-iceberg-credentials
+              mountPath: /etc/duckflight/secrets/readonly-iceberg
               readOnly: true
             {{- end }}
             {{- if .Values.s3.existingSecret }}
@@ -368,13 +381,20 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 10
             failureThreshold: 10
-      {{- $secretVolumes := or .Values.iceberg.existingSecret .Values.s3.existingSecret .Values.auth.existingSecret .Values.auth.readOnlyTokensSecret.name }}
+      {{- $secretVolumes := or .Values.iceberg.existingSecret .Values.s3.existingSecret .Values.auth.existingSecret .Values.auth.readOnlyTokensSecret.name .Values.readOnly.icebergSecret }}
       {{- if or $secretVolumes .Values.tls.enabled .Values.extensions.image .Values.reconcileSql.existingSecret .Values.tempDir.path }}
       volumes:
         {{- if .Values.iceberg.existingSecret }}
         - name: iceberg-credentials
           secret:
             secretName: {{ .Values.iceberg.existingSecret }}
+        {{- end }}
+        {{- if .Values.readOnly.icebergSecret }}
+        # Not optional: a read-only instance must not fall back to the main
+        # client, so the pod waits for the Secret.
+        - name: readonly-iceberg-credentials
+          secret:
+            secretName: {{ .Values.readOnly.icebergSecret }}
         {{- end }}
         {{- if .Values.s3.existingSecret }}
         - name: s3-credentials

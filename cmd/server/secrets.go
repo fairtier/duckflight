@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/fairtier/duckflight/internal/config"
 )
 
 // secretEnvNames are the settings that carry a credential. Each can be given
@@ -26,6 +28,8 @@ var secretEnvNames = []string{
 	"AUTH_JWT_SECRET",
 	"ICEBERG_CLIENT_ID",
 	"ICEBERG_CLIENT_SECRET",
+	"READ_ONLY_ICEBERG_CLIENT_ID",
+	"READ_ONLY_ICEBERG_CLIENT_SECRET",
 	"S3_ACCESS_KEY",
 	"S3_SECRET_KEY",
 }
@@ -85,4 +89,25 @@ func secretValue(name string) (string, error) {
 	// Editors and `echo` end a file with a newline that is not part of the
 	// value.
 	return strings.TrimRight(string(b), "\r\n"), nil
+}
+
+// setReadOnlyCatalogClient gives the read-only instance its own catalog client
+// (READ_ONLY_ICEBERG_CLIENT_ID/SECRET), so that the catalog refuses its writes
+// too. Both or neither, and only with read-only sessions on: a client set for
+// an instance that does not run, or half of one, is a mistake to report rather
+// than a reason to fall back to the main instance's read-write client.
+func setReadOnlyCatalogClient(cfg *config.Config, secrets map[string]string) error {
+	id, secret := secrets["READ_ONLY_ICEBERG_CLIENT_ID"], secrets["READ_ONLY_ICEBERG_CLIENT_SECRET"]
+	switch {
+	case id == "" && secret == "":
+		return nil
+	case id == "" || secret == "":
+		return errors.New("READ_ONLY_ICEBERG_CLIENT_ID and READ_ONLY_ICEBERG_CLIENT_SECRET must be set together")
+	case cfg.ReadOnly == nil:
+		return errors.New("READ_ONLY_ICEBERG_CLIENT_ID is set but read-only sessions are off (no AUTH_READONLY_TOKENS, AUTH_READONLY_USERS or READ_ONLY_SESSIONS)")
+	case cfg.IcebergEndpoint == "":
+		return errors.New("READ_ONLY_ICEBERG_CLIENT_ID is set but ICEBERG_ENDPOINT is not")
+	}
+	cfg.ReadOnly.IcebergClientID, cfg.ReadOnly.IcebergClientSecret = id, secret
+	return nil
 }

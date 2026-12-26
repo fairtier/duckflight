@@ -98,7 +98,7 @@ func NewEngine(cfg *config.Config) (*Engine, error) {
 			perConnBestEffort = append(perConnBestEffort, b)
 		}
 	}
-	harden := hardenSQL(allowedDirectories(cfg.AllowedDirectories, cfg), tokenAllowedPaths(cfg))
+	harden := hardenSQL(allowedDirectories(cfg.AllowedDirectories, cfg), tokenAllowedPaths(cfg, false))
 	connector, err := newLockedConnector(mainDSN, append(once, boot...), bestEffort, harden, perConn, perConnBestEffort)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create DuckDB connector: %w", err)
@@ -281,15 +281,17 @@ func bootPlan(cfg *config.Config, mode bootMode) (once, boot, bestEffort []bootS
 		return once, boot, bestEffort
 	}
 
-	// Catalog auth (OAuth2) — optional
-	if cfg.IcebergClientID != "" {
+	// Catalog auth (OAuth2) — optional. The read-only instance may have a
+	// client of its own (ReadOnlyConfig.IcebergClientID).
+	clientID, clientSecret := cfg.CatalogClient(readOnly)
+	if clientID != "" {
 		boot = append(boot, bootStatement{"create iceberg secret", fmt.Sprintf(
 			`CREATE SECRET IF NOT EXISTS iceberg_secret (
 				TYPE iceberg,
 				CLIENT_ID %s,
 				CLIENT_SECRET %s,
 				OAUTH2_SERVER_URI %s
-			)`, quoteLiteral(cfg.IcebergClientID), quoteLiteral(cfg.IcebergClientSecret), quoteLiteral(cfg.IcebergOAuth2URI))})
+			)`, quoteLiteral(clientID), quoteLiteral(clientSecret), quoteLiteral(cfg.IcebergOAuth2URI))})
 	}
 
 	// S3 data layer credentials — optional
@@ -314,7 +316,7 @@ func bootPlan(cfg *config.Config, mode bootMode) (once, boot, bestEffort []bootS
 	// ATTACH iceberg catalog
 	attachSQL := fmt.Sprintf("ATTACH IF NOT EXISTS %s AS lake (TYPE iceberg, ENDPOINT %s",
 		quoteLiteral(cfg.IcebergWarehouse), quoteLiteral(cfg.IcebergEndpoint))
-	if cfg.IcebergClientID != "" {
+	if clientID != "" {
 		attachSQL += ", SECRET 'iceberg_secret'"
 	} else {
 		attachSQL += ", AUTHORIZATION_TYPE 'none'"
