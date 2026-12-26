@@ -122,6 +122,11 @@ type ReadOnlyConfig struct {
 	// and 5m.
 	RetryInitial time.Duration
 	RetryMax     time.Duration
+	// RefreshCatalogClient, when set, reads the read-only client's id and
+	// secret again before each retried boot, so that a credential corrected
+	// after the server started (a mounted Secret the kubelet updates) is
+	// picked up without a restart.
+	RefreshCatalogClient func() (id, secret string, err error)
 }
 
 // CatalogClient is the OAuth2 client an instance signs in to the Iceberg

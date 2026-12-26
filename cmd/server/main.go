@@ -202,6 +202,9 @@ func run() error {
 		slog.Error("invalid configuration", slog.String("error", err.Error()))
 		return err
 	}
+	if cfg.ReadOnly != nil && cfg.ReadOnly.IcebergClientID != "" {
+		cfg.ReadOnly.RefreshCatalogClient = readOnlyCatalogClientRefresher()
+	}
 
 	// After the read-only settings: a percentage is shared between the two.
 	mainLimit, roLimit, err := config.ResolveMemoryLimits(envOr("MEMORY_LIMIT", "1GB"),

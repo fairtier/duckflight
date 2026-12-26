@@ -161,3 +161,38 @@ func TestLoadSecretsReadOnlyCatalogClient(t *testing.T) {
 		t.Fatal("missing READ_ONLY_ICEBERG_CLIENT_ID_FILE accepted")
 	}
 }
+
+func TestReadOnlyCatalogClientRefresher(t *testing.T) {
+	clearSecretEnv(t)
+	if readOnlyCatalogClientRefresher() != nil {
+		t.Fatal("a refresher without files")
+	}
+	dir := t.TempDir()
+	idPath, secretPath := filepath.Join(dir, "id"), filepath.Join(dir, "secret")
+	writeFile := func(p, v string) {
+		if err := os.WriteFile(p, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(idPath, "ro-id\n")
+	writeFile(secretPath, "old\n")
+	t.Setenv("READ_ONLY_ICEBERG_CLIENT_ID_FILE", idPath)
+	t.Setenv("READ_ONLY_ICEBERG_CLIENT_SECRET_FILE", secretPath)
+	refresh := readOnlyCatalogClientRefresher()
+	if refresh == nil {
+		t.Fatal("no refresher with both files")
+	}
+	writeFile(secretPath, "new\n")
+	id, secret, err := refresh()
+	if err != nil || id != "ro-id" || secret != "new" {
+		t.Fatalf("refresh = %q, %q, %v; want the file's current content", id, secret, err)
+	}
+	writeFile(secretPath, "")
+	if _, _, err := refresh(); err == nil {
+		t.Fatal("half a client accepted")
+	}
+	_ = os.Remove(idPath)
+	if _, _, err := refresh(); err == nil || strings.Contains(err.Error(), "new") {
+		t.Fatalf("missing file: err = %v", err)
+	}
+}

@@ -4,7 +4,9 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/fairtier/duckflight/internal/auth"
 	"github.com/fairtier/duckflight/internal/config"
+	"github.com/fairtier/duckflight/internal/engine"
 	"github.com/fairtier/duckflight/internal/server"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -212,7 +215,8 @@ func TestReadOnlySessions(t *testing.T) {
 				require.NoError(t, err)
 				defer func() { _ = st.Close(ctx) }()
 				params := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema(
-					[]arrow.Field{{Name: "p", Type: arrow.PrimitiveTypes.Int64}}, nil))
+					[]arrow.Field{{Name: "p", Type: arrow.PrimitiveTypes.Int64}}, nil,
+				))
 				defer params.Release()
 				params.Field(0).(*array.Int64Builder).Append(41)
 				rec := params.NewRecordBatch()
@@ -227,7 +231,8 @@ func TestReadOnlySessions(t *testing.T) {
 
 			t.Run("ingest", func(t *testing.T) {
 				b := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema(
-					[]arrow.Field{{Name: "i", Type: arrow.PrimitiveTypes.Int64}}, nil))
+					[]arrow.Field{{Name: "i", Type: arrow.PrimitiveTypes.Int64}}, nil,
+				))
 				defer b.Release()
 				b.Field(0).(*array.Int64Builder).Append(1)
 				rec := b.NewRecordBatch()
@@ -415,4 +420,86 @@ func TestReadOnlyMultiStatement(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "4", got)
 	})
+}
+
+// TestReadOnlyEngineCannotBoot: New succeeds while the read-only instance
+// cannot boot; the main instance serves; read-only requests, by credential
+// and by header, answer Unavailable on every path rather than being served
+// by the main instance; once the instance boots they are served by it.
+func TestReadOnlyEngineCannotBoot(t *testing.T) {
+	var refused atomic.Bool
+	refused.Store(true)
+	restore := server.SetReadOnlyEngineConstructor(func(cfg *config.Config) (*engine.Engine, error) {
+		if refused.Load() {
+			return nil, errors.New("boot SQL failed (attach iceberg catalog): HTTP 403")
+		}
+		return engine.NewReadOnlyEngine(cfg)
+	})
+	defer restore()
+	ensureTestMetrics()
+	cfg := &config.Config{
+		MemoryLimit: "256MB", MaxThreads: 2, QueryTimeout: "20s", PoolSize: 2,
+		ReadOnly: &config.ReadOnlyConfig{
+			PoolSize: 1, MemoryLimit: "128MB",
+			RetryInitial: 20 * time.Millisecond, RetryMax: 50 * time.Millisecond,
+		},
+	}
+	srv, err := server.New(cfg)
+	require.NoError(t, err, "the server must start while its read-only engine cannot")
+	mw, err := auth.Middleware(auth.Config{StaticTokens: []string{rwToken}, ReadOnlyStaticTokens: []string{roToken}})
+	require.NoError(t, err)
+	fs := flight.NewServerWithMiddleware([]flight.ServerMiddleware{*mw})
+	fs.RegisterFlightService(flightsql.NewFlightServer(srv))
+	require.NoError(t, fs.Init("localhost:0"))
+	go func() { _ = fs.Serve() }()
+	t.Cleanup(func() { fs.Shutdown(); _ = srv.Close() })
+	f := readOnlyFixture{addr: fs.Addr().String()}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	rw := f.dial(t, &bearer{token: rwToken})
+	ro := f.dial(t, &bearer{token: roToken})
+	selfRO := f.dial(t, &bearer{token: rwToken, readOnly: "true"})
+
+	_, err = rw.ExecuteUpdate(ctx, "CREATE TABLE boot_t AS SELECT 1 AS i")
+	require.NoError(t, err)
+	got, err := queryString(ctx, rw, "SELECT i FROM boot_t")
+	require.NoError(t, err)
+	require.Equal(t, "1", got)
+	require.Nil(t, srv.ReadOnlyEngine())
+
+	for name, c := range map[string]*flightsql.Client{"read-only token": ro, "read-only header": selfRO} {
+		_, err := c.Execute(ctx, "SELECT 1")
+		requireCode(t, codes.Unavailable, err, name+": Execute")
+		require.Contains(t, err.Error(), "read-only engine is not available yet")
+		require.NotContains(t, err.Error(), "403", name+": the boot error reached the caller")
+		_, err = c.Prepare(ctx, "SELECT 1")
+		requireCode(t, codes.Unavailable, err, name+": Prepare")
+		_, err = c.BeginTransaction(ctx)
+		requireCode(t, codes.Unavailable, err, name+": BeginTransaction")
+		// Metadata: the FlightInfo needs no engine; reading it does.
+		info, err := c.GetTables(ctx, &flightsql.GetTablesOpts{})
+		require.NoError(t, err, name+": GetTables")
+		rdr, err := c.DoGet(ctx, info.Endpoint[0].Ticket)
+		if err == nil {
+			for rdr.Next() {
+			}
+			err = rdr.Err()
+			rdr.Release()
+		}
+		requireCode(t, codes.Unavailable, err, name+": GetTables DoGet")
+	}
+
+	refused.Store(false)
+	select {
+	case <-srv.ReadOnlyReady():
+	case <-time.After(30 * time.Second):
+		t.Fatal("the read-only engine did not boot once it could")
+	}
+	got, err = queryString(ctx, ro, "SELECT 42")
+	require.NoError(t, err)
+	require.Equal(t, "42", got)
+	_, err = ro.ExecuteUpdate(ctx, "CREATE TABLE boot_ro AS SELECT 1 AS i")
+	requireCode(t, codes.PermissionDenied, err, "read-only write")
+	require.True(t, sqlInfoReadOnly(ctx, t, ro))
 }

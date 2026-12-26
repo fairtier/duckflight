@@ -142,7 +142,7 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 	// does not stop the server: the main instance serves, read-only requests
 	// answer Unavailable, and the boot is retried until it works.
 	if cfg.ReadOnly != nil {
-		srv.roBoot = startReadOnly(cleanupCtx, cfg, resourceTTL, engine.NewReadOnlyEngine, startPlane)
+		srv.roBoot = startReadOnly(cleanupCtx, cfg, resourceTTL, newReadOnlyEngine, startPlane)
 	}
 	// After roBoot is set: the gauges' callback reads it.
 	srv.gauges = registerServerGauges(srv)
@@ -150,16 +150,6 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 
 	globalEngine = eng
 	return srv, nil
-}
-
-// planes returns the server's planes, the main one first.
-func (s *DuckFlightSQLServer) planes() []*plane {
-	if s.roBoot != nil {
-		if ro, err := s.roBoot.current(); err == nil {
-			return []*plane{s.rw, ro}
-		}
-	}
-	return []*plane{s.rw}
 }
 
 // DoGetSqlInfo answers from the read-only registration for a read-only

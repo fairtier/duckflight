@@ -154,7 +154,7 @@ passes only files.
 | `AUTH_READONLY_TOKENS`  |                 | Comma-separated bearer tokens whose every request is read-only (see [Read-only sessions](#read-only-sessions)). Setting it turns read-only sessions on. A token in both this and `AUTH_TOKENS` is read-only |
 | `AUTH_READONLY_USERS`   |                 | Comma-separated usernames from `AUTH_USERS` whose handshake-issued tokens are read-only (decided per request, so it also applies to tokens already issued). An unknown name refuses startup. Setting it turns read-only sessions on |
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
-| `READ_ONLY_ICEBERG_CLIENT_ID`, `READ_ONLY_ICEBERG_CLIENT_SECRET` | the main client | The read-only instance's own OAuth2 client for the catalog, with the same token endpoint (`ICEBERG_OAUTH2_URI`). Give it a principal the catalog lets read and nothing else, so that the catalog refuses the read-only instance's writes too, not only DuckDB. Both or neither, and not without `ICEBERG_ENDPOINT` (either refuses startup); ignored with a warning while read-only sessions are off. It limits the catalog only: with `S3_ENDPOINT` set the instance still reads storage with the main S3 key. Rotating it needs a restart |
+| `READ_ONLY_ICEBERG_CLIENT_ID`, `READ_ONLY_ICEBERG_CLIENT_SECRET` | the main client | The read-only instance's own OAuth2 client for the catalog, with the same token endpoint (`ICEBERG_OAUTH2_URI`). Give it a principal the catalog lets read and nothing else, so that the catalog refuses the read-only instance's writes too, not only DuckDB. Both or neither, and not without `ICEBERG_ENDPOINT` (either refuses startup); ignored with a warning while read-only sessions are off. It limits the catalog only: with `S3_ENDPOINT` set the instance still reads storage with the main S3 key. Rotating it needs a restart once the instance is up; while it is failing to boot, each retry reads the `_FILE` form again, so a corrected Secret is picked up without one |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
 | `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
 | `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` (if set) as an exact URL in `allowed_paths` |
@@ -634,7 +634,11 @@ instance serves. Read-only requests are answered `Unavailable` ("read-only
 engine is not available yet", with the number of failed attempts; the cause
 is in the server log, not in the answer), and the boot is retried in the
 background, every 5 seconds at first and doubling up to every 5 minutes, until
-it works: no restart is needed once the cause is gone. Each failure is a WARN
+it works: no restart is needed once the cause is gone (a grant made, the
+catalog back; a corrected read-only client is read again on each retry when it
+comes from `READ_ONLY_ICEBERG_CLIENT_*_FILE`). The first attempt is made before
+the server listens, so a catalog that hangs rather than refuses delays the
+start by DuckDB's HTTP timeout. Each failure is a WARN
 log line; `duckflight_read_only_available` says whether the instance is up
 (0/1), `duckflight_read_only_boot_failures_total` counts the failures, and the gRPC health service
 `duckflight.ReadOnly` is `NOT_SERVING` until the instance has booted. The

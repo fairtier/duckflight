@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -36,6 +37,10 @@ type readOnlyBoot struct {
 	// failures counts failed boot attempts, for the metric.
 	failures int64
 }
+
+// newReadOnlyEngine boots the read-only instance; a variable so that tests
+// can make it fail.
+var newReadOnlyEngine = engine.NewReadOnlyEngine
 
 // errReadOnlyStarting is the answer to a read-only request while the
 // read-only instance is not up. Unavailable, because it is retryable: the
@@ -85,6 +90,19 @@ func startReadOnly(ctx context.Context, cfg *config.Config, resourceTTL time.Dur
 		maxWait = defaultReadOnlyRetryMax
 	}
 	go func() {
+		retry := newEngine
+		if refresh := cfg.ReadOnly.RefreshCatalogClient; refresh != nil {
+			retry = func(cfg *config.Config) (*engine.Engine, error) {
+				id, secret, err := refresh()
+				if err != nil {
+					return nil, fmt.Errorf("read the read-only catalog client again: %w", err)
+				}
+				c, ro := *cfg, *cfg.ReadOnly
+				ro.IcebergClientID, ro.IcebergClientSecret = id, secret
+				c.ReadOnly = &ro
+				return newEngine(&c)
+			}
+		}
 		wait := initial
 		for {
 			timer := time.NewTimer(wait)
@@ -94,7 +112,7 @@ func startReadOnly(ctx context.Context, cfg *config.Config, resourceTTL time.Dur
 				return
 			case <-timer.C:
 			}
-			if b.attempt(cfg, resourceTTL, newEngine, onReady) {
+			if b.attempt(cfg, resourceTTL, retry, onReady) {
 				return
 			}
 			wait = min(2*wait, maxWait)
