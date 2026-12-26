@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -42,9 +43,102 @@ type bootStatement struct {
 	sql   string
 }
 
-// NewEngine creates a new in-memory DuckDB engine with the given config.
+// bootMode says which of DuckFlight's DuckDB instances a boot plan is for.
+type bootMode int
+
+const (
+	// modeUnrestricted is the main instance with Config.Unrestricted: no
+	// lockdown, extensions autoload, every connection re-runs the boot SQL.
+	modeUnrestricted bootMode = iota
+	// modeLocked is the main, read-write instance, locked down once booted.
+	modeLocked
+	// modeReadOnly is the read-only instance: locked down, lake READ_ONLY.
+	modeReadOnly
+)
+
+// lockedDown reports whether the instance is cut off from the outside after
+// boot, so that everything it needs must be loaded before.
+func (m bootMode) lockedDown() bool { return m != modeUnrestricted }
+
+// mainDSN is applied when the locked-down main instance is opened. Persistent
+// secrets would be read from (and written to) the server user's home
+// directory; the instance gets exactly the secrets boot SQL creates. Community
+// extensions stay allowed: an extras image may carry one for LoadExtensions,
+// and once external access is off nothing more can be loaded anyway.
+const mainDSN = "?allow_persistent_secrets=false"
+
+// NewEngine creates the main, read-write in-memory DuckDB engine.
+//
+// Unless cfg.Unrestricted, the instance is locked down exactly like the
+// read-only one once it has booted: allowed_directories (the warehouse and the
+// catalog), enable_external_access=false and lock_configuration=true. What a
+// client can then reach is the lake, through the catalog, and nothing else of
+// the machine: no local file (not /proc/self/environ, not a mounted Secret), no
+// other bucket or URL, no extension load, no SET. Writes to the lake keep
+// working because allowed_directories admits writes as well as reads.
 func NewEngine(cfg *config.Config) (*Engine, error) {
-	once, boot, bestEffort := bootPlan(cfg, false)
+	if cfg.Unrestricted {
+		return newUnrestrictedEngine(cfg)
+	}
+	once, boot, bestEffort := bootPlan(cfg, modeLocked)
+	// Every connection after the first re-attaches the lake if a client
+	// DETACHed it (a no-op otherwise), then makes sure of the default
+	// namespace and USEs it. Nothing else can run again after the lockdown:
+	// SETs are locked and INSTALL/LOAD need external access.
+	var perConn []bootStatement
+	for _, b := range boot {
+		if b.label == labelAttach {
+			perConn = append(perConn, b)
+		}
+	}
+	var perConnBestEffort []bootStatement
+	for _, b := range bestEffort {
+		if !strings.HasPrefix(b.sql, "SET ") {
+			perConnBestEffort = append(perConnBestEffort, b)
+		}
+	}
+	harden := hardenSQL(allowedDirectories(cfg.AllowedDirectories, cfg), tokenAllowedPaths(cfg))
+	connector, err := newLockedConnector(mainDSN, append(once, boot...), bestEffort, harden, perConn, perConnBestEffort)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create DuckDB connector: %w", err)
+	}
+	return newEngine(connector, cfg, cfg.PoolSize, "")
+}
+
+// newLockedConnector opens an instance that boots once, on its first
+// connection, and then hardens itself. Every later connection runs perConn
+// (fatal) and perConnBestEffort, which must be statements the locked instance
+// still accepts.
+func newLockedConnector(dsn string, boot, bestEffort, harden, perConn, perConnBestEffort []bootStatement) (*duckdb.Connector, error) {
+	var (
+		mu       sync.Mutex
+		hardened bool
+	)
+	return duckdb.NewConnector(dsn, func(execer driver.ExecerContext) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if hardened {
+			if err := runBoot(execer, perConn); err != nil {
+				return err
+			}
+			runBestEffort(execer, perConnBestEffort)
+			return nil
+		}
+		if err := runBoot(execer, boot); err != nil {
+			return err
+		}
+		runBestEffort(execer, bestEffort)
+		if err := runBoot(execer, harden); err != nil {
+			return err
+		}
+		hardened = true
+		return nil
+	})
+}
+
+// newUnrestrictedEngine is the main instance without a lockdown.
+func newUnrestrictedEngine(cfg *config.Config) (*Engine, error) {
+	once, boot, bestEffort := bootPlan(cfg, modeUnrestricted)
 	var (
 		mu     sync.Mutex
 		booted bool
@@ -98,12 +192,13 @@ func newEngine(connector *duckdb.Connector, cfg *config.Config, poolSize int, la
 // The other SETs are instance-wide too, but stay in boot: DuckDB accepts them
 // at any time, and repeating them undoes a client's SET memory_limit.
 //
-// readOnly builds the plan for the read-only instance, which differs in what
-// it must have in place *before* [hardenSQL] cuts it off from the outside:
-// every extension Iceberg reads need is loaded explicitly (nothing can be
-// autoloaded afterwards), the catalog is attached READ_ONLY, and nothing tries
-// to create the default namespace.
-func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootStatement) {
+// A locked-down instance (mode.lockedDown) differs in what it must have in
+// place *before* [hardenSQL] cuts it off from the outside: every extension
+// Iceberg needs is loaded explicitly, because nothing can be autoloaded
+// afterwards. The read-only instance also attaches the catalog READ_ONLY and
+// never tries to create the default namespace.
+func bootPlan(cfg *config.Config, mode bootMode) (once, boot, bestEffort []bootStatement) {
+	readOnly := mode == modeReadOnly
 	memoryLimit, tempDir := cfg.MemoryLimit, cfg.TempDirectory
 	tempMax, readOnlyTempMax := cfg.SpillLimits()
 	if readOnly {
@@ -156,21 +251,33 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 		}
 	}
 
-	if cfg.IcebergEndpoint == "" {
-		return once, boot, bestEffort
+	var extensions []string
+	if cfg.IcebergEndpoint != "" {
+		extensions = append(extensions, "iceberg")
+		if mode.lockedDown() {
+			// An unrestricted instance autoloads these on first use. A
+			// locked-down one cannot: once external access is off, loading an
+			// extension file is refused, and the first Iceberg scan would fail
+			// on the missing S3 filesystem or Avro manifest reader.
+			extensions = append(extensions, "httpfs", "avro")
+		}
 	}
-
-	extensions := []string{"iceberg"}
-	if readOnly {
-		// The main instance autoloads these on first use. The read-only
-		// instance cannot: once external access is off, loading an
-		// extension file is refused, and the first Iceberg scan would fail
-		// on the missing S3 filesystem or Avro manifest reader.
-		extensions = append(extensions, "httpfs", "avro")
+	if !readOnly {
+		for _, ext := range cfg.LoadExtensions {
+			if !slices.Contains(extensions, ext) {
+				extensions = append(extensions, ext)
+			}
+		}
 	}
 	for _, ext := range extensions {
-		boot = append(boot, bootStatement{"install " + ext, "INSTALL " + ext})
-		boot = append(boot, bootStatement{"load " + ext, "LOAD " + ext})
+		// Names are spliced as identifiers: quote them, so a configured name
+		// cannot carry a second statement.
+		boot = append(boot, bootStatement{"install " + ext, "INSTALL " + quoteIdent(ext)})
+		boot = append(boot, bootStatement{"load " + ext, "LOAD " + quoteIdent(ext)})
+	}
+
+	if cfg.IcebergEndpoint == "" {
+		return once, boot, bestEffort
 	}
 
 	// Catalog auth (OAuth2) — optional
@@ -229,7 +336,7 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 		attachSQL += ", READ_ONLY"
 	}
 	attachSQL += ")"
-	boot = append(boot, bootStatement{"attach iceberg catalog", attachSQL})
+	boot = append(boot, bootStatement{labelAttach, attachSQL})
 
 	// The namespace USE points at must exist in the catalog, and nothing
 	// else creates it. DuckDB-Iceberg accepts USE of a namespace it has
@@ -251,6 +358,9 @@ func bootPlan(cfg *config.Config, readOnly bool) (once, boot, bestEffort []bootS
 	bestEffort = append(bestEffort, useLakeDefault)
 	return once, boot, bestEffort
 }
+
+// labelAttach labels the ATTACH of the Iceberg catalog.
+const labelAttach = "attach iceberg catalog"
 
 var useLakeDefault = bootStatement{"use lake.default", "USE lake.\"default\""}
 

@@ -28,7 +28,7 @@ func TestS3SecretUsesTLSByDefault(t *testing.T) {
 			S3SecretKey:      "s",
 			S3DisableSSL:     tc.disable,
 		}
-		_, boot, _ := bootPlan(cfg, false)
+		_, boot, _ := bootPlan(cfg, modeUnrestricted)
 		var secret string
 		for _, b := range boot {
 			if b.label == "create s3 secret" {

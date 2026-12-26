@@ -145,10 +145,11 @@ func TestReplaceConnectionsUnderLoad(t *testing.T) {
 	}
 }
 
-// Repeating the instance-wide SETs is what undoes a client's.
+// Repeating the instance-wide SETs is what undoes a client's. Only an
+// unrestricted instance lets a client SET anything.
 func TestReplacementRestoresInstanceSettings(t *testing.T) {
 	ctx := context.Background()
-	eng, err := NewEngine(&config.Config{MemoryLimit: "256MiB", MaxThreads: 2, PoolSize: 1})
+	eng, err := NewEngine(&config.Config{MemoryLimit: "256MiB", MaxThreads: 2, PoolSize: 1, Unrestricted: true})
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}

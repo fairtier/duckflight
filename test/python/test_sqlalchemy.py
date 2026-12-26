@@ -17,6 +17,7 @@ small seeded dataset (see ``test/sqlalchemy_integration_test.go``).
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import text
 
 
@@ -123,12 +124,18 @@ def test_temp_table_survives_across_rpcs(raw_adbc):
     assert rows == [(2,)]
 
 
-def test_set_variable_sticks(raw_adbc):
-    """A SET in one RPC must affect the next — verifies session-pinned state."""
-    raw_adbc.execute("SET memory_limit='256MB'")
-    rows = raw_adbc.execute("SELECT current_setting('memory_limit')")
-    # DuckDB normalizes memory limits to MiB; tolerate "256.0 MiB" / "256.0MiB".
-    assert "MiB" in rows[0][0]
+def test_use_sticks(raw_adbc):
+    """A USE in one RPC must affect the next — verifies session-pinned state."""
+    raw_adbc.execute("CREATE SCHEMA IF NOT EXISTS sqla_pinned")
+    raw_adbc.execute("USE sqla_pinned")
+    rows = raw_adbc.execute("SELECT current_schema()")
+    assert rows == [("sqla_pinned",)]
+
+
+def test_set_is_refused(raw_adbc):
+    """The server's configuration is locked: a client SET fails, and says so."""
+    with pytest.raises(Exception, match="locked"):
+        raw_adbc.execute("SET memory_limit='256MB'")
 
 
 # ---------------------------------------------------------------------------

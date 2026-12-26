@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -91,12 +92,11 @@ func queryError(prefix string, err error) error {
 // An error here must not be swallowed: executing a BEGIN we failed to check
 // recreates exactly the BEGIN-in-BEGIN abort this exists to prevent.
 //
-// When RejectClientExtensions is configured, the same pass refuses any
-// statement that installs, loads or updates an extension — see
-// [DuckFlightSQLServer.rejectExtensionStatements].
+// The same pass applies the client statement policy — see
+// [DuckFlightSQLServer.checkClientStatement].
 func (s *DuckFlightSQLServer) shouldSkipTxnControl(ctx context.Context, ac *engine.ArrowConn, query, txnID string) (bool, error) {
 	intent, stmtType := ac.ClassifyStatement(ctx, query)
-	if err := s.rejectExtensionStatements(query, stmtType); err != nil {
+	if err := s.checkClientStatement(query, stmtType); err != nil {
 		return false, err
 	}
 	if intent == engine.TxnIntentNone && stmtType != duckdb.STATEMENT_TYPE_MULTI {
@@ -139,8 +139,37 @@ var errBeginWithoutSession = status.Error(codes.FailedPrecondition,
 var errClientExtensions = status.Error(codes.PermissionDenied,
 	"INSTALL/LOAD statements are managed by the server and cannot be issued by clients")
 
-// rejectExtensionStatements enforces REJECT_CLIENT_EXTENSIONS on query, whose
+// errClientSecrets is the refusal for client secret DDL on a locked-down
+// instance.
+var errClientSecrets = status.Error(codes.PermissionDenied,
+	"CREATE SECRET and DROP SECRET are managed by the server and cannot be issued by clients "+
+		"(a statement other than SELECT/INSERT/UPDATE/DELETE that contains the word SECRET is refused)")
+
+// secretKeyword finds the SECRET keyword. A keyword cannot be split by a
+// comment, quoted or escaped, and is never next to an identifier character, so
+// every CREATE/DROP SECRET contains a match. The match is not a parse:
+// "secret" as a name, a string or in a comment matches too.
+var secretKeyword = regexp.MustCompile(`(?i)\bsecret\b`)
+
+// checkClientStatement applies the statement policy to client SQL whose
 // statement type the serving connection already reported as stmtType.
+//
+// On a locked-down main instance (anything but Config.Unrestricted) a client
+// may not create, replace or drop a secret. The lockdown does not stop that by
+// itself, and a client's secret is a way around it: an http secret's
+// HTTP_PROXY, scoped to the catalog or the bucket, sends the server's own
+// catalog and storage requests, with their tokens, through any host the client
+// names; an s3 secret's ENDPOINT points requests for an allowed path at any
+// host on the network; CREATE OR REPLACE replaces the server's own. DuckDB
+// reports CREATE SECRET as a CREATE statement, like CREATE TABLE, and cannot
+// prepare it when the secret type's extension is not loaded, so neither its
+// statement type nor the guard's prepare can single it out. The keyword can:
+// every statement that is not a plain SELECT/INSERT/UPDATE/DELETE or
+// transaction control, scripts included, is refused when it contains the
+// word, which errs on the side of refusing CREATE TABLE secret (…). The hot
+// path never pays for it.
+//
+// Then REJECT_CLIENT_EXTENSIONS:
 //
 // A single INSTALL or LOAD classifies as STATEMENT_TYPE_LOAD and is refused on
 // that alone. Everything else that could hide one — a multi-statement script,
@@ -153,19 +182,23 @@ var errClientExtensions = status.Error(codes.PermissionDenied,
 // SQL that the guard cannot even split is refused as a syntax error: the
 // serving connection would reject it too, and "no LOAD in here" would be a
 // guess about text nobody could parse.
-func (s *DuckFlightSQLServer) rejectExtensionStatements(query string, stmtType duckdb.StmtType) error {
-	if !s.rejectClientExtensions {
-		return nil
-	}
+func (s *DuckFlightSQLServer) checkClientStatement(query string, stmtType duckdb.StmtType) error {
 	switch stmtType {
-	case duckdb.STATEMENT_TYPE_LOAD:
-		return errClientExtensions
 	case duckdb.STATEMENT_TYPE_SELECT,
 		duckdb.STATEMENT_TYPE_INSERT,
 		duckdb.STATEMENT_TYPE_UPDATE,
 		duckdb.STATEMENT_TYPE_DELETE,
 		duckdb.STATEMENT_TYPE_TRANSACTION:
 		return nil
+	}
+	if s.lockedDown && secretKeyword.MatchString(query) {
+		return errClientSecrets
+	}
+	if !s.rejectClientExtensions {
+		return nil
+	}
+	if stmtType == duckdb.STATEMENT_TYPE_LOAD {
+		return errClientExtensions
 	}
 	found, err := s.guard.ExtensionStatements(query)
 	if err != nil {
@@ -187,11 +220,11 @@ func (s *DuckFlightSQLServer) rejectExtensionStatements(query string, stmtType d
 // whose leading statements duckdb-go executes. Classifying the wrapped text
 // rather than the client's catches exactly that.
 func (s *DuckFlightSQLServer) checkWrappedProbe(ctx context.Context, ac *engine.ArrowConn, wrapped string) error {
-	if !s.rejectClientExtensions {
+	if !s.rejectClientExtensions && !s.lockedDown {
 		return nil
 	}
 	_, stmtType := ac.ClassifyStatement(ctx, wrapped)
-	return s.rejectExtensionStatements(wrapped, stmtType)
+	return s.checkClientStatement(wrapped, stmtType)
 }
 
 var (

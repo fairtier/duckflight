@@ -123,12 +123,12 @@ func TestReadOnlySessions(t *testing.T) {
 	ro := f.dial(t, &bearer{token: roToken})
 	selfRO := f.dial(t, &bearer{token: rwToken, readOnly: "true"})
 
-	// The read-write credential is unaffected: it writes, and reads files.
+	// The read-write credential writes, but reads no local file either: the
+	// main instance is locked down too.
 	_, err := rw.ExecuteUpdate(ctx, "CREATE TABLE rw_only AS SELECT 1 AS i")
 	require.NoError(t, err)
-	got, err := queryString(ctx, rw, "SELECT count(*) FROM read_text('/proc/self/environ')")
-	require.NoError(t, err)
-	require.Equal(t, "1", got)
+	_, err = queryString(ctx, rw, "SELECT count(*) FROM read_text('/proc/self/environ')")
+	require.ErrorContains(t, err, "disabled by configuration")
 
 	readOnlyClients := map[string]*flightsql.Client{"read-only token": ro, "self-restricted header": selfRO}
 	for name, c := range readOnlyClients {

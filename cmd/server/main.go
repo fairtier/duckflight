@@ -65,6 +65,14 @@ func run() error {
 
 	ctx := context.Background()
 
+	// First, before anything can start DuckDB: credentials leave the
+	// environment here.
+	secrets, err := loadSecrets()
+	if err != nil {
+		slog.Error("invalid configuration", slog.String("error", err.Error()))
+		return err
+	}
+
 	// Initialize OpenTelemetry (before slog wiring, since we need the LoggerProvider).
 	tel, err := telemetry.Setup(ctx, telemetry.Config{
 		OTLPEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
@@ -135,13 +143,13 @@ func run() error {
 		MaxResultBytes:      maxResultBytes,
 		IcebergEndpoint:     os.Getenv("ICEBERG_ENDPOINT"),
 		IcebergWarehouse:    os.Getenv("ICEBERG_WAREHOUSE"),
-		IcebergClientID:     os.Getenv("ICEBERG_CLIENT_ID"),
-		IcebergClientSecret: os.Getenv("ICEBERG_CLIENT_SECRET"),
+		IcebergClientID:     secrets["ICEBERG_CLIENT_ID"],
+		IcebergClientSecret: secrets["ICEBERG_CLIENT_SECRET"],
 		IcebergOAuth2URI:    os.Getenv("ICEBERG_OAUTH2_URI"),
 		S3Endpoint:          s3Endpoint,
 		S3DisableSSL:        s3DisableSSL,
-		S3AccessKey:         os.Getenv("S3_ACCESS_KEY"),
-		S3SecretKey:         os.Getenv("S3_SECRET_KEY"),
+		S3AccessKey:         secrets["S3_ACCESS_KEY"],
+		S3SecretKey:         secrets["S3_SECRET_KEY"],
 		S3Region:            os.Getenv("S3_REGION"),
 		S3URLStyle:          os.Getenv("S3_URL_STYLE"),
 		ExtensionDir:        os.Getenv("EXTENSION_DIR"),
@@ -150,11 +158,22 @@ func run() error {
 		RejectClientExtensions: envBool("REJECT_CLIENT_EXTENSIONS"),
 		TempDirectory:          os.Getenv("TEMP_DIRECTORY"),
 		TempMaxMiB:             tempMaxMiB,
+		Unrestricted:           envBool("UNRESTRICTED_ENGINE"),
+		LoadExtensions:         parseCSV(os.Getenv("LOAD_EXTENSIONS")),
+	}
+	// Unset keeps the default (s3:// with Iceberg); set-but-empty means no
+	// allowlist at all, so the instance can open no file or URL but the
+	// catalog.
+	if v, ok := os.LookupEnv("ALLOWED_DIRECTORIES"); ok {
+		cfg.AllowedDirectories = parseCSV(v)
+		if cfg.AllowedDirectories == nil {
+			cfg.AllowedDirectories = []string{}
+		}
 	}
 
 	// Read-only sessions: on when a read-only credential is configured, or
 	// explicitly (for callers that only self-restrict with the header).
-	roTokens := parseCSV(os.Getenv("AUTH_READONLY_TOKENS"))
+	roTokens := parseCSV(secrets["AUTH_READONLY_TOKENS"])
 	roUsers := parseCSV(os.Getenv("AUTH_READONLY_USERS"))
 	if len(roTokens) > 0 || len(roUsers) > 0 || envBool("READ_ONLY_SESSIONS") {
 		roPoolSize, err := envInt("READ_ONLY_POOL_SIZE", 0)
@@ -196,7 +215,7 @@ func run() error {
 		return err
 	}
 
-	users, err := parseUsers(os.Getenv("AUTH_USERS"))
+	users, err := parseUsers(secrets["AUTH_USERS"])
 	if err != nil {
 		slog.Error("invalid AUTH_USERS", slog.String("error", err.Error()))
 		return err
@@ -209,9 +228,9 @@ func run() error {
 	authCfg := auth.Config{
 		Disabled:             envBool("AUTH_DISABLED"),
 		Users:                users,
-		JWTSecret:            []byte(os.Getenv("AUTH_JWT_SECRET")),
+		JWTSecret:            []byte(secrets["AUTH_JWT_SECRET"]),
 		JWTTTL:               jwtTTL,
-		StaticTokens:         parseCSV(os.Getenv("AUTH_TOKENS")),
+		StaticTokens:         parseCSV(secrets["AUTH_TOKENS"]),
 		ReadOnlyStaticTokens: roTokens,
 		ReadOnlyUsers:        roUsers,
 	}
@@ -303,6 +322,9 @@ func run() error {
 
 	// One unambiguous line about the security posture, so an open server is
 	// never something you have to infer from a missing log entry.
+	if cfg.Unrestricted {
+		slog.Warn("UNRESTRICTED ENGINE (UNRESTRICTED_ENGINE=true) — every read-write client can read the server's credentials and any file or URL the process reaches, and change any setting")
+	}
 	if authCfg.Disabled {
 		slog.Warn("AUTH DISABLED (AUTH_DISABLED=true) — every network peer can execute arbitrary SQL; only the x-duckflight-read-only header makes a request read-only")
 	} else {

@@ -91,11 +91,21 @@ Once running, the Flight SQL server is available at `localhost:31337` and Promet
 LISTEN_ADDR=0.0.0.0:31337 ./duckflight
 ```
 
-Without Iceberg configuration, the server starts with a plain in-memory DuckDB — useful for testing the Flight SQL protocol.
+Without Iceberg configuration, the server starts with a plain in-memory DuckDB — useful for testing the Flight SQL protocol. It is locked down like any other (see [Security](#security)): to query local files, list their directory in `ALLOWED_DIRECTORIES`.
 
 ## Configuration
 
-All configuration is via environment variables:
+All configuration is via environment variables. Each credential —
+`AUTH_TOKENS`, `AUTH_READONLY_TOKENS`, `AUTH_USERS`, `AUTH_JWT_SECRET`,
+`ICEBERG_CLIENT_ID`, `ICEBERG_CLIENT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` —
+can instead be given as `<NAME>_FILE`, the path of a file holding it (a
+mounted Kubernetes or Docker secret; one trailing newline is dropped, a missing
+file reads as unset, setting both forms refuses startup). Prefer the file: what
+is in a process's environment at start stays readable in `/proc/self/environ`
+for its whole life, whatever the process unsets. The server removes the
+variables and every `AWS_*` variable from its environment before DuckDB starts
+(DuckDB copies `AWS_*` into settings any client can read), and the Helm chart
+passes only files.
 
 | Variable                | Default         | Description                                                                                                            |
 |-------------------------|-----------------|------------------------------------------------------------------------------------------------------------------------|
@@ -133,8 +143,11 @@ All configuration is via environment variables:
 | `S3_REGION`             |                 | S3 region                                                                                                              |
 | `S3_URL_STYLE`          |                 | `path` for MinIO, `vhost` for AWS                                                                                      |
 | `EXTENSION_DIR`         | `/extensions` (image) | DuckDB `extension_directory` holding pre-installed extensions                                                    |
-| `RECONCILE_SQL_PATH`    |                 | Path to a SQL file executed instance-wide at startup and re-executed whenever its content changes (~10s poll). Meant for operator-managed `CREATE OR REPLACE SECRET` / `LOAD` statements delivered as a mounted Secret; rotation reaches every pooled connection with no restart. Missing file = nothing to do; a failing file is logged (label only, never the SQL text) and does not stop the server |
-| `REJECT_CLIENT_EXTENSIONS` | `false`      | `true`/`1` to refuse a client-issued `INSTALL`/`LOAD`/`UPDATE EXTENSIONS` (`PermissionDenied`), alone or anywhere in a multi-statement script — the script is split with DuckDB's parser and refused before any of it runs. Provision extensions via `EXTENSION_DIR` and reconcile SQL. Note this only covers extensions: for a caller that must not write or reach files/network, use a read-only credential (see [Read-only sessions](#read-only-sessions)) |
+| `RECONCILE_SQL_PATH`    |                 | Path to a SQL file executed instance-wide at startup and re-executed whenever its content changes (~10s poll). Meant for operator-managed `CREATE OR REPLACE SECRET` statements delivered as a mounted Secret; rotation reaches every pooled connection with no restart. It runs after the lockdown, so `LOAD`, `SET` and `ATTACH` outside `ALLOWED_DIRECTORIES` fail there (unless `UNRESTRICTED_ENGINE`). Missing file = nothing to do; a failing file is logged (label only, never the SQL text) and does not stop the server |
+| `REJECT_CLIENT_EXTENSIONS` | `false`      | `true`/`1` to refuse a client-issued `INSTALL`/`LOAD`/`UPDATE EXTENSIONS` (`PermissionDenied`), alone or anywhere in a multi-statement script — the script is split with DuckDB's parser and refused before any of it runs. The locked-down engine refuses them anyway; this gives the clearer error. Provision extensions via `EXTENSION_DIR` and `LOAD_EXTENSIONS` |
+| `ALLOWED_DIRECTORIES`   | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the main instance may read **and write** once locked down (DuckDB `allowed_directories`). Must cover the warehouse; narrow it to the bucket, e.g. `s3://warehouse/`. Local directories may be listed for a server that serves local files. Set but empty = nothing but the catalog. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` as an exact URL in `allowed_paths`. See [Security](#security) |
+| `LOAD_EXTENSIONS`       |                 | Comma-separated extensions the main instance loads at boot, from `EXTENSION_DIR`, before its lockdown. Nothing can be installed, loaded or autoloaded afterwards. `iceberg`, `httpfs` and `avro` are loaded without being named when `ICEBERG_ENDPOINT` is set |
+| `UNRESTRICTED_ENGINE`   | `false`         | `true`/`1` turns the main instance's lockdown off, as before 0.6: every read-write client can then read the server's credentials and any file or URL the process reaches, load extensions and `SET` anything. Only for a server whose every client is as trusted as its operator |
 | `AUTH_READONLY_TOKENS`  |                 | Comma-separated bearer tokens whose every request is read-only (see [Read-only sessions](#read-only-sessions)). Setting it turns read-only sessions on. A token in both this and `AUTH_TOKENS` is read-only |
 | `AUTH_READONLY_USERS`   |                 | Comma-separated usernames from `AUTH_USERS` whose handshake-issued tokens are read-only (decided per request, so it also applies to tokens already issued). An unknown name refuses startup. Setting it turns read-only sessions on |
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
@@ -298,7 +311,8 @@ counts refusals by `limit` (`principal`, `auth_failure`).
 ### Sessions: when a client needs cookies
 
 A session is one DuckDB connection of the client's own. It keeps temporary
-tables, `SET`/`USE` and a SQL `BEGIN` from one statement to the next. The server
+tables, `USE`, `SET VARIABLE` (and `SET`, on an [unrestricted](#security) server)
+and a SQL `BEGIN` from one statement to the next. The server
 knows a client by its login (`AUTH_USERS`: user and password) or, with a token
 (`AUTH_TOKENS`, OIDC), by the session cookie `arrow_flight_session_id` that it
 sends with its first answer. It never goes by the network address.
@@ -311,7 +325,7 @@ call then runs on a clean connection:
 | Queries, prepared statements, parameters, bulk ingest, cancel | work |
 | Flight SQL transactions (ADBC with autocommit off) | work, including temporary tables and settings inside them |
 | Several statements in one script | share one connection |
-| Temporary tables, `SET`, `USE` between statements | are gone with the next statement |
+| Temporary tables, `USE`, variables between statements | are gone with the next statement |
 | `BEGIN` as a statement of its own | is refused, because nothing would be left to commit |
 | ADBC bulk ingest with autocommit off | commits at once: the driver does not say which transaction it belongs to |
 
@@ -622,16 +636,69 @@ extension was not loaded at boot) fail and are logged.
 
 ## Security
 
-**Threat model.** Any holder of a read-write credential is fully trusted: it
-runs arbitrary DuckDB SQL with the server's privileges — it can write and drop
-lake tables, `COPY … TO 's3://…'`, read local files (including
-`/proc/self/environ`, which holds the S3 and catalog credentials) and reach the
-network. Read-write credentials belong to operators and trusted services only.
-`REJECT_CLIENT_EXTENSIONS` keeps extension management server-side but is not a
-privilege boundary.
+**Threat model.** A holder of a read-write credential may change the lake: it
+writes, alters and drops tables in the attached catalog, and nothing narrows
+that per table. It may **not** have the server's own reach. Since 0.6 the main
+instance is locked down once booted, like the read-only one (below), unless
+`UNRESTRICTED_ENGINE` is set. Before 0.6 every read-write client could read
+`/proc/self/environ` (the catalog's client secret, the S3 key, the server's own
+tokens), `COPY … TO` any bucket the key reached, load extensions and reach the
+network. Every credential the server held while such clients had access should
+be treated as read by them, and rotated when one of them leaves.
 
-A read-only credential is meant for a less trusted caller — an AI agent, an
-ad-hoc explore UI. The boundary is two independent layers: the parser check
+**The main instance's lockdown.** After booting (extensions, the server's
+secrets, the catalog attached), the main instance sets `allowed_directories`
+(`ALLOWED_DIRECTORIES`: the warehouse, plus the catalog endpoint), `allowed_paths`
+(the OAuth2 token URL), `enable_external_access = false` and
+`lock_configuration = true`, all instance-wide and one-way. Verified against
+Lakekeeper + S3 in `test/iceberg_locked_test.go` and on a bare instance in
+`internal/engine/locked_test.go`, a read-write client then cannot:
+
+- read any local file: `read_text('/proc/self/environ')`, `/proc/self/mem`,
+  the mounted Secret files, `glob('/**')`, `read_csv('/etc/passwd')`;
+- read or write outside `allowed_directories`: `COPY … TO` a local path,
+  another bucket or a URL, `EXPORT DATABASE`, `read_parquet` of another bucket,
+  `read_csv('http://…')`;
+- `INSTALL`, `LOAD` or autoload an extension;
+- `ATTACH` a local file, an object outside the warehouse, or another catalog
+  (`ATTACH … (TYPE iceberg, ENDPOINT 'http://elsewhere')` is refused because the
+  REST catalog's requests are checked against the allowlist too);
+- change any setting: `SET`/`RESET`/`PRAGMA` and the table functions that set
+  things (`enable_profiling()`, `enable_logging()`), so neither
+  `allowed_directories`, nor `temp_directory`, nor `http_proxy` (which would send
+  the server's catalog and storage requests through a host of the client's
+  choosing);
+- create, replace or drop a secret. DuckDB allows that under the lockdown, and
+  an `http` secret's `HTTP_PROXY` scoped to the catalog or bucket redirects the
+  server's own requests just as `SET http_proxy` would, so the server refuses
+  any statement other than `SELECT`/`INSERT`/`UPDATE`/`DELETE`/transaction
+  control that contains the word `SECRET` (`PermissionDenied`). That is a
+  keyword match, not a parse, and errs on refusing: `CREATE TABLE secret (…)`
+  is refused too;
+- see a secret in clear: `duckdb_secrets()` is redacted, `redact := false`
+  refused, and `current_setting('s3_secret_access_key')` is empty because no
+  `AWS_*` variable is left for DuckDB to copy.
+
+What still works: reads and writes of the lake through the catalog (`CREATE
+TABLE`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE … AS`, `DROP`, schemas,
+transactions, `iceberg_snapshots`), temp and in-memory tables, `USE`,
+`ATTACH ':memory:'`, bulk ingest, spilling to `TEMP_DIRECTORY`. A client's
+`DETACH lake` lasts until the next connection boots, which attaches it again.
+
+What a client loses, on purpose: `SET` of anything, `TimeZone` included (the
+server's settings apply), extensions other than the loaded ones, local files and
+URLs outside `ALLOWED_DIRECTORIES`, `duckdb_extensions()` (it lists the
+extension directory, which is not allowed). A server that needs any of that
+for clients it trusts like itself sets `UNRESTRICTED_ENGINE`.
+
+**Residual, on both instances:** inside `allowed_directories` DuckDB permits
+raw reads and writes of objects, so a read-write client can `COPY … TO` or
+`read_parquet` any key of the warehouse bucket, around the catalog. It can
+change the lake through the catalog anyway; narrow `ALLOWED_DIRECTORIES` to the
+warehouse bucket so that this is all it reaches.
+
+A read-only credential is meant for a caller that may also not *change* the
+lake — an AI agent, an ad-hoc explore UI. The boundary is two independent layers: the parser check
 above, and the engine confinement below it, which holds on its own if the
 parser check ever misses something. Verified against Lakekeeper + S3 in
 `test/iceberg_integration_test.go`, the read-only *instance itself* (with the
@@ -721,6 +788,10 @@ For [read-only sessions](#read-only-sessions) the chart can take two values from
 
 - `auth.readOnlyTokensSecret` (`name`, `key`): the read-only tokens, when they live apart from `auth.existingSecret`. Without the Secret the server starts with read-only sessions off.
 - `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected.
+
+`engine.warehouseBucketSecret` does the same for the main instance's `ALLOWED_DIRECTORIES`; there the pod waits for the Secret, since the main instance would serve nothing without it. `engine.allowedDirectories`, `engine.loadExtensions` and `engine.unrestricted` set the other [lockdown](#security) values.
+
+The chart mounts every credential Secret (`auth.existingSecret`, `auth.readOnlyTokensSecret`, `iceberg.existingSecret`, `s3.existingSecret`) as files under `/etc/duckflight/secrets/` and passes their paths as `<NAME>_FILE`, never the values as environment variables. Up to chart 0.0.18 they were environment variables, which every read-write client of an unrestricted engine could read in `/proc/self/environ`.
 
 ## Upgrading from DuckDB 1.5: partition-evolved tables
 
