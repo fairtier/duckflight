@@ -305,7 +305,8 @@ func TestTxnIntentSpellings(t *testing.T) {
 // behavior, so the next bump finds out if it moves.
 func TestInvalidationPolicy(t *testing.T) {
 	ctx := context.Background()
-	eng, err := NewEngine(&config.Config{MemoryLimit: "256MB", MaxThreads: 1, PoolSize: 1})
+	// The policy is a SET, which only an unrestricted instance takes.
+	eng, err := NewEngine(&config.Config{MemoryLimit: "256MB", MaxThreads: 1, PoolSize: 1, Unrestricted: true})
 	if err != nil {
 		t.Fatal(err)
 	}

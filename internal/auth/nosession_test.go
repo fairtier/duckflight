@@ -44,6 +44,9 @@ func pooledClients(t *testing.T, poolSize int) (*server.DuckFlightSQLServer, fun
 		QueryTimeout: "10s",
 		PoolSize:     poolSize,
 		ReadOnly:     &config.ReadOnlyConfig{PoolSize: poolSize},
+		// These tests change settings to show that none outlives its
+		// request, which only an unrestricted instance lets a client do.
+		Unrestricted: true,
 	})
 	require.NoError(t, err)
 	mw, err := auth.Middleware(auth.Config{

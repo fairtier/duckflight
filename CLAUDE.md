@@ -56,11 +56,11 @@ internal/
   config/config.go           Config struct + DefaultConfig()
   duckdblink/                link.sh + loader/: CGO_LDFLAGS linking DuckDB without tpch/tpcds (the shipped link)
   engine/
-    engine.go                DuckDB connector lifecycle, boot SQL, Iceberg ATTACH
+    engine.go                DuckDB connector lifecycle, boot SQL, Iceberg ATTACH, main-instance lockdown
     pool.go                  Bounded channel-based ArrowConn pool
     ingest.go                Bulk ingest through DuckDB's query appender (ArrowConn.Ingest, ColumnDefs)
     typename.go              DuckDB logical type → SQL type name, for the table ingest creates
-    readonly.go              Hardened read-only DuckDB instance (ext access off, lake READ_ONLY, config locked)
+    readonly.go              Hardened read-only DuckDB instance (ext access off, lake READ_ONLY, config locked); allowlists + hardenSQL shared with the main instance
     metrics.go               Per-pool instruments (idle/max gauges, acquire duration, recycle counters)
   notices/                   Generator for the image's THIRD_PARTY_NOTICES (build tool, not linked into the server)
   otelutil/otelutil.go       Shared OTel scope name, Tracer()/Meter(), span error recording
@@ -117,7 +117,7 @@ middleware was deliberately not used: no TTL, unbounded store growth from
 non-echoing clients, panics on store errors, no identity binding. Envoy
 stickiness still hashes the `authorization` header (one token → one pod); the
 cookie splits sessions *within* the pod. This makes DuckDB-native
-`BEGIN`/`COMMIT`/`ROLLBACK`, `CREATE TEMP TABLE`, `SET`, `PRAGMA`, `ATTACH`,
+`BEGIN`/`COMMIT`/`ROLLBACK`, `CREATE TEMP TABLE`, `SET` (unrestricted only), `PRAGMA`, `ATTACH`,
 and prepared statements behave the way standard SQL clients (SQLAlchemy, ADBC
 DBAPI with `autocommit=False`, JDBC) expect. Anonymous (no-auth) requests fall
 back to one-shot pool borrowing. Sessions idle longer than the resource TTL
@@ -150,6 +150,45 @@ Kubernetes evicts the pod when the volume is full. A query over a limit gets
 `ResourceExhausted` with advice (`queryError`), not DuckDB's text, which suggests
 raising the limit. Percentages and the spill limit are totals for the process,
 shared with the read-only instance ([internal/config/memory.go](internal/config/memory.go)).
+
+**The main instance is locked down too** (`NewEngine`, unless
+`UNRESTRICTED_ENGINE`). Read-write clients may change the lake but not have the
+server's reach: before this, `read_text('/proc/self/environ')` on the main
+instance returned the catalog secret, the S3 key and the server's own tokens,
+and `COPY … TO` reached any bucket the key did. The first connection boots
+everything (all SETs, explicit `INSTALL`/`LOAD` of iceberg, httpfs, avro and
+`LOAD_EXTENSIONS` — nothing autoloads afterwards —, secrets, ATTACH, then
+`hardenSQL` with `ALLOWED_DIRECTORIES` + the catalog); every later connection
+re-runs only the ATTACH (`IF NOT EXISTS`) and the best-effort CREATE SCHEMA/USE, never a SET, which
+the lock refuses. Empirics on DuckDB 2.0.1, pinned by
+`internal/engine/locked_test.go` and `test/iceberg_locked_test.go`: once
+external access is off DuckDB itself refuses `SET enable_external_access`,
+`allowed_directories`, `allowed_paths`, `temp_directory`,
+`allow_unredacted_secrets`, `allow_community_extensions` even without the
+lock; `lock_configuration` adds every other setting, `http_proxy` being the one
+that matters, plus `RESET` and `enable_profiling()`/`enable_logging()`, but
+also a client's harmless `SET TimeZone` (accepted cost; `USE` and `SET
+VARIABLE` still work). It does **not** stop `CREATE SECRET`, and a client's
+`http` secret with `HTTP_PROXY` scoped to the catalog URL routes the server's
+own requests through the client's proxy (measured), so
+`checkClientStatement` refuses any non-SELECT/DML statement containing the word
+`SECRET`: DuckDB types CREATE SECRET as CREATE and the guard instance cannot
+prepare it without the type's extension, so a keyword match is the only sound
+test (it over-refuses `CREATE TABLE secret`). ATTACH/DETACH are refused the
+same way: an `ATTACH 'other_wh' AS x (TYPE iceberg, ENDPOINT '<our catalog>')`
+naming no secret picks the server's iceberg secret by type (found in review,
+reproduced), and attachments are instance-wide, so a client could replace
+`lake` for everyone. `duckdb_extensions()` fails on a
+locked instance (it lists the extension directory). Credentials: env vars stay
+in `/proc/self/environ` after `os.Unsetenv` (it edits libc's list, not the
+kernel's copy), so the chart passes `<NAME>_FILE` paths
+(`cmd/server/secrets.go`); the server still unsets them and every `AWS_*`
+variable, because httpfs copies `AWS_*` into `s3_*` settings that
+`current_setting('s3_secret_access_key')` returns in clear even under the
+lock. Secret files left on disk are safe for the same reason
+`/proc/self/environ` is: no local path is allowed. Read-once-and-unlink was
+rejected: a container restart (OOM kill, liveness) re-runs no init container,
+so the secret would be gone.
 
 **Read-only sessions are a second DuckDB instance.** A request whose identity
 is read-only (`AUTH_READONLY_TOKENS`, `AUTH_READONLY_USERS`, or the
@@ -558,9 +597,13 @@ All via environment variables. See README.md for the full table. Key ones:
   `RATE_LIMIT_TRUSTED_PROXIES` — whose `x-forwarded-for` counts. An rps of 0
   turns a limit off (README "Rate limiting")
 - `LOG_LEVEL` — slog level (DEBUG, INFO, WARN, ERROR)
+- `UNRESTRICTED_ENGINE`, `ALLOWED_DIRECTORIES`, `LOAD_EXTENSIONS` — the main
+  instance's lockdown (README "Security"); every credential setting also
+  takes `<NAME>_FILE`
 - `RECONCILE_SQL_PATH` — operator-managed SQL file (typically a mounted
   Secret), executed instance-wide at startup and re-executed on content
-  change (`internal/engine/reconcile.go`). DuckDB temporary secrets and
+  change (`internal/engine/reconcile.go`). It runs after the lockdown: only
+  what the locked instance accepts (secrets, ATTACH inside the allowlist). DuckDB temporary secrets and
   loaded extensions are instance-wide, so rotation reaches every pooled
   connection without a restart. Errors report a label, never the SQL text.
 - `REJECT_CLIENT_EXTENSIONS` — refuse a client-issued `INSTALL`/`LOAD`/`UPDATE

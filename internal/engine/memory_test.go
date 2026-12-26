@@ -43,6 +43,8 @@ func TestQueryOverSpillLimitFails(t *testing.T) {
 	cfg := &config.Config{
 		MemoryLimit: "64MB", MaxThreads: 2, PoolSize: 1,
 		TempDirectory: filepath.Join(t.TempDir(), "spill"), TempMaxMiB: 8,
+		// A client SET of the limit is only possible unrestricted.
+		Unrestricted: true,
 	}
 	eng, err := NewEngine(cfg)
 	if err != nil {

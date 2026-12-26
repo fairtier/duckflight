@@ -62,17 +62,19 @@ extensions:
 # Optional operator-managed SQL, executed instance-wide at startup and
 # re-executed whenever the mounted content changes (secret rotation without a
 # pod restart). Point it at a Secret holding one SQL file — typically
-# CREATE OR REPLACE SECRET / LOAD statements. The volume is mounted
-# `optional`, so the pod is healthy before the Secret exists.
+# CREATE OR REPLACE SECRET statements. It runs after the lockdown (see engine
+# below), so LOAD, SET and ATTACH of anything outside allowedDirectories fail
+# there. The volume is mounted `optional`, so the pod is healthy before the
+# Secret exists.
 reconcileSql:
   existingSecret: ""
   key: "reconcile.sql"
 
 # Refuse a client-issued INSTALL/LOAD/UPDATE EXTENSIONS, alone or anywhere in
 # a multi-statement script (DuckDB's parser splits the script before any of it
-# runs). Only covers extensions: for a caller that must not write or reach
-# files and the network, use a read-only credential. Provision extensions
-# through the baked extension directory and reconcile SQL.
+# runs), with a clearer error than the locked-down engine's own refusal (see
+# engine below). Provision extensions through the baked extension directory
+# and engine.loadExtensions.
 rejectClientExtensions: false
 
 # DuckDB spill directory. Without one, an in-memory engine errors on
@@ -139,6 +141,32 @@ readOnly:
   warehouseBucketSecret:
     name: ""
     key: bucket
+
+# The main, read-write DuckDB instance. Unless unrestricted, it is locked
+# down once booted, like the read-only one: no file or URL outside
+# allowedDirectories (so not /proc/self/environ, nor the Secret files the
+# credentials are mounted from), no INSTALL/LOAD, no SET, no client-created
+# secrets. Reads and writes of the lake through the catalog keep working.
+# See the README's "Security" section.
+engine:
+  # true runs the main instance without that lockdown (UNRESTRICTED_ENGINE):
+  # every read-write client can read the server's credentials and any file
+  # or URL the pod reaches. Only where every client is as trusted as you.
+  unrestricted: false
+  # Paths the main instance may read and write (DuckDB allowed_directories).
+  # Must cover the warehouse. Empty list = the default, "s3://" (any bucket
+  # the S3 credential reaches); narrow it, e.g. ["s3://warehouse/"]. The
+  # Iceberg catalog endpoint is always added.
+  allowedDirectories: []
+  # Also allow the bucket whose name is in this Secret, as s3://<bucket>/.
+  # The pod waits for the Secret.
+  warehouseBucketSecret:
+    name: ""
+    key: bucket
+  # Extensions to load at boot, before the lockdown, from the extension
+  # directory (the image's set plus extensions.image). Nothing can be loaded
+  # or autoloaded later. iceberg, httpfs and avro need no entry.
+  loadExtensions: []
 
 oidc:
   issuer: ""    # full issuer URL; enables OIDC bearer-token acceptance

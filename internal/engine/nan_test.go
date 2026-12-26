@@ -91,7 +91,7 @@ func TestParquetNaNOutsideStatistics(t *testing.T) {
 	}
 
 	t.Run("main", func(t *testing.T) {
-		eng, err := NewEngine(&config.Config{MemoryLimit: "256MB", MaxThreads: 1, PoolSize: 1})
+		eng, err := NewEngine(&config.Config{MemoryLimit: "256MB", MaxThreads: 1, PoolSize: 1, AllowedDirectories: []string{dir + "/"}})
 		if err != nil {
 			t.Fatal(err)
 		}

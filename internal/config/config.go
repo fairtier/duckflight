@@ -56,6 +56,32 @@ type Config struct {
 	// Metering
 	MaxResultBytes int64
 
+	// Unrestricted turns off the lockdown of the main instance and runs it
+	// as DuckFlight did before 0.6: any file or URL the process can reach,
+	// INSTALL/LOAD, SET of any setting, client-created secrets. Every
+	// authenticated read-write client can then read the process's
+	// credentials (read_text('/proc/self/environ'), the mounted Secret files)
+	// and write anywhere they reach. Only for a server whose every client is
+	// as trusted as its operator. See [Config.AllowedDirectories].
+	Unrestricted bool
+
+	// AllowedDirectories are the only path/URL prefixes the locked-down main
+	// instance may read or write once external access is off (DuckDB's
+	// allowed_directories): the warehouse, for Iceberg data and metadata
+	// files. nil means ["s3://"] when an Iceberg catalog is configured and
+	// nothing otherwise; narrow it to the warehouse bucket
+	// ("s3://warehouse/"). The catalog endpoint is always added, and an
+	// OAuth2 token URI to allowed_paths. Local directories may be listed
+	// too, for a server that serves local files. Ignored when Unrestricted.
+	AllowedDirectories []string
+
+	// LoadExtensions are extensions the main instance loads at boot, before
+	// the lockdown, from ExtensionDir (the server image's set plus an extras
+	// image). Nothing can be installed, loaded or autoloaded afterwards, so
+	// an extension a query needs must be named here. iceberg, httpfs and avro
+	// are loaded without being named when an Iceberg catalog is configured.
+	LoadExtensions []string
+
 	// ReadOnly enables read-only sessions, served by a second, hardened
 	// DuckDB instance. nil (the default) disables them: no second instance
 	// is created and a read-only request is refused.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"github.com/fairtier/duckflight/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,7 +23,8 @@ func TestTablesWithSchemaAnyStringLayout(t *testing.T) {
 		"SET arrow_large_buffer_size = true",
 	} {
 		t.Run(setting, func(t *testing.T) {
-			client, _ := newMultiStatementClients(t, true, 2)
+			// Only an unrestricted instance takes a client's SET.
+			client, _ := newMultiStatementClients(t, true, 2, func(c *config.Config) { c.Unrestricted = true })
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			_, err := client.ExecuteUpdate(ctx, "CREATE TEMP TABLE layout_t (a VARCHAR, b INT)")

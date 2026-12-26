@@ -72,6 +72,9 @@ func (s *IcebergSuite) SetupSuite() {
 		S3SecretKey:  minioPassword,
 		S3Region:     "local-01",
 		S3URLStyle:   "path",
+		// The main instance is locked down too (the default), confined to
+		// the warehouse bucket.
+		AllowedDirectories: []string{"s3://" + minioBucket + "/"},
 		// Read-only sessions on, confined to the warehouse bucket — the
 		// narrowed allowlist the README recommends over the s3:// default.
 		ReadOnly: &config.ReadOnlyConfig{
@@ -320,11 +323,12 @@ func (s *IcebergSuite) TestIceberg_MissingTableKeepsPoolAlive() {
 	}
 	s.Require().Error(err, "query against a missing table must fail")
 
-	// Recycle every pooled connection: a SET marks its connection dirty, so
+	// Recycle every pooled connection: DDL marks its connection dirty, so
 	// the pool closes it and boots a replacement, which runs the boot SQL
-	// against the (possibly poisoned) catalog.
+	// against the (possibly poisoned) catalog. (A SET did, before the main
+	// instance locked its configuration.)
 	for range 2 * poolSize {
-		_, err := s.client.ExecuteUpdate(ctx, "SET threads = 2")
+		_, err := s.client.ExecuteUpdate(ctx, "CREATE TEMP TABLE recycle AS SELECT 1 AS i")
 		s.Require().NoError(err)
 	}
 

@@ -59,6 +59,9 @@ type DuckFlightSQLServer struct {
 	// rejectClientExtensions refuses client-issued INSTALL/LOAD statements;
 	// extensions are then managed exclusively through boot/reconcile SQL.
 	rejectClientExtensions bool
+	// lockedDown is true unless Config.Unrestricted: the main instance is
+	// hardened, and clients may not create or drop secrets on it.
+	lockedDown bool
 	// guard classifies client SQL on its own isolated DuckDB instance. Only
 	// opened when a policy needs it; nil otherwise.
 	guard *sqlguard.Guard
@@ -127,6 +130,7 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 		stopCleanup:            stopCleanup,
 		tracer:                 otelutil.Tracer(),
 		rejectClientExtensions: cfg.RejectClientExtensions,
+		lockedDown:             !cfg.Unrestricted,
 		guard:                  guard,
 	}
 	if roEng != nil {

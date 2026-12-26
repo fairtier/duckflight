@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/fairtier/duckflight/internal/config"
 )
 
 // TestLinkedExtensions checks what the shipped link (internal/duckdblink)
@@ -13,7 +15,13 @@ import (
 // loaded, and the TPC-H and TPC-DS generators are not in it at all. It only
 // builds with duckdb_use_static_lib, which is how CI and the image build.
 func TestLinkedExtensions(t *testing.T) {
-	eng := newTestEngine(t)
+	// duckdb_extensions() lists the extension directory, which a locked-down
+	// instance may not read.
+	eng, err := NewEngine(&config.Config{MemoryLimit: "256MB", MaxThreads: 2, PoolSize: 1, Unrestricted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
 	ac := acquire(t, eng)
 
 	rows := queryStrings(t, ac, `SELECT extension_name, install_mode, loaded FROM duckdb_extensions()
