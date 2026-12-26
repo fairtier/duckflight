@@ -1,6 +1,9 @@
 image:
-  repository: yourorg/duckflight
-  tag: latest
+  repository: ghcr.io/fairtier/duckflight
+  # "" = the chart's appVersion: the image released from the same commit as
+  # the chart (both release workflows check that they agree). Pin a tag here
+  # to run another image with this chart.
+  tag: ""
   pullPolicy: IfNotPresent
 
 tenant: ""

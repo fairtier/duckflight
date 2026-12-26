@@ -833,13 +833,15 @@ The allowlists are required for the lake: without `engine.allowedDirectories`
 (or `engine.warehouseBucketSecret`) the server reaches the catalog but refuses
 every table's data files, and says so in a WARN at startup.
 
+The image defaults to `ghcr.io/fairtier/duckflight:<appVersion>`, the image released from the chart's own commit; set `image.tag` to run another.
+
 The chart includes: Deployment, Service, HPA, Gateway API GRPCRoute, and Envoy Gateway BackendTrafficPolicy for consistent-hash routing on the `authorization` header.
 
 For [read-only sessions](#read-only-sessions) the chart can take two values from Secrets that exist only in the cluster:
 
 - `auth.readOnlyTokensSecret` (`name`, `key`): the read-only tokens, when they live apart from `auth.existingSecret`. Without the Secret the server starts with read-only sessions off.
 - `readOnly.icebergSecret`: a Secret with `client-id` and `client-secret`, the read-only instance's own catalog client (`READ_ONLY_ICEBERG_CLIENT_ID`/`_SECRET`, as files). The pod waits for it.
-- `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected.
+- `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected. Kubernetes then passes the entry as `s3://$(READ_ONLY_WAREHOUSE_BUCKET)/`, which the server drops with a WARN, so the startup line says the allowlist is empty.
 
 `engine.warehouseBucketSecret` does the same for the main instance's `ALLOWED_DIRECTORIES`; there the pod waits for the Secret, since the main instance would serve nothing without it. `engine.allowedDirectories`, `engine.loadExtensions` and `engine.unrestricted` set the other [lockdown](#security) values.
 

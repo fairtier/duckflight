@@ -167,7 +167,7 @@ func run() error {
 	}
 	// Unset and empty are the same: the instance can open no file or URL but
 	// the catalog (logAllowlists warns at startup).
-	cfg.AllowedDirectories = parseCSV(os.Getenv("ALLOWED_DIRECTORIES"))
+	cfg.AllowedDirectories = allowlistFromEnv(slog.Default(), "ALLOWED_DIRECTORIES")
 
 	// Read-only sessions: on when a read-only credential is configured, or
 	// explicitly (for callers that only self-restrict with the header).
@@ -183,7 +183,7 @@ func run() error {
 			PoolSize: roPoolSize,
 		}
 		// Unset and empty are the same, as for ALLOWED_DIRECTORIES.
-		ro.AllowedDirectories = parseCSV(os.Getenv("READ_ONLY_ALLOWED_DIRECTORIES"))
+		ro.AllowedDirectories = allowlistFromEnv(slog.Default(), "READ_ONLY_ALLOWED_DIRECTORIES")
 		cfg.ReadOnly = ro
 	}
 	if err := setReadOnlyCatalogClient(cfg, secrets); err != nil {
