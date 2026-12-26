@@ -131,9 +131,10 @@ readOnly:
   poolSize: 0        # 0 = resources.poolSize
   memoryLimit: ""    # "" = resources.memoryLimit
   # Paths the read-only instance may open (DuckDB allowed_directories). Must
-  # cover the warehouse location. Empty list = the default, "s3://" (any
-  # bucket the S3 credential can read); narrow it, e.g. ["s3://warehouse/"].
-  # The Iceberg catalog endpoint is always added.
+  # name the warehouse, e.g. ["s3://warehouse/"], here or through
+  # warehouseBucketSecret. Empty (and no Secret) = nothing but the catalog:
+  # every read of a table's data files is refused, and the server WARNs at
+  # startup. The Iceberg catalog endpoint is always added.
   allowedDirectories: []
   # Also allow the bucket whose name is in this Secret, as s3://<bucket>/. For
   # deployments that only know the bucket at run time. Without the Secret, read-only queries on
@@ -162,9 +163,10 @@ engine:
   # or URL the pod reaches. Only where every client is as trusted as you.
   unrestricted: false
   # Paths the main instance may read and write (DuckDB allowed_directories).
-  # Must cover the warehouse. Empty list = the default, "s3://" (any bucket
-  # the S3 credential reaches); narrow it, e.g. ["s3://warehouse/"]. The
-  # Iceberg catalog endpoint is always added.
+  # Must name the warehouse, e.g. ["s3://warehouse/"], here or through
+  # warehouseBucketSecret. Empty (and no Secret) = nothing but the catalog:
+  # every read of a table's data files is refused, and the server WARNs at
+  # startup. The Iceberg catalog endpoint is always added.
   allowedDirectories: []
   # Also allow the bucket whose name is in this Secret, as s3://<bucket>/.
   # The pod waits for the Secret.

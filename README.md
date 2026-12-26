@@ -148,7 +148,7 @@ passes only files.
 | `EXTENSION_DIR`         | `/extensions` (image) | DuckDB `extension_directory` holding pre-installed extensions                                                    |
 | `RECONCILE_SQL_PATH`    |                 | Path to a SQL file executed instance-wide at startup and re-executed whenever its content changes (~10s poll). Meant for operator-managed `CREATE OR REPLACE SECRET` statements delivered as a mounted Secret; rotation reaches every pooled connection with no restart. It runs after the lockdown, so `LOAD`, `SET` and `ATTACH` outside `ALLOWED_DIRECTORIES` fail there (unless `UNRESTRICTED_ENGINE`). Missing file = nothing to do; a failing file is logged (label only, never the SQL text) and does not stop the server |
 | `REJECT_CLIENT_EXTENSIONS` | `false`      | `true`/`1` to refuse a client-issued `INSTALL`/`LOAD`/`UPDATE EXTENSIONS` (`PermissionDenied`), alone or anywhere in a multi-statement script — the script is split with DuckDB's parser and refused before any of it runs. The locked-down engine refuses them anyway; this gives the clearer error. Provision extensions via `EXTENSION_DIR` and `LOAD_EXTENSIONS` |
-| `ALLOWED_DIRECTORIES`   | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the main instance may read **and write** once locked down (DuckDB `allowed_directories`). Must cover the warehouse; narrow it to the bucket, e.g. `s3://warehouse/`. Local directories may be listed for a server that serves local files. Set but empty = nothing but the catalog. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` as an exact URL in `allowed_paths`. See [Security](#security) |
+| `ALLOWED_DIRECTORIES`   | none            | Comma-separated path/URL prefixes the main instance may read **and write** once locked down (DuckDB `allowed_directories`). Must name the warehouse, e.g. `s3://warehouse/`. Local directories may be listed for a server that serves local files. Unset or empty = nothing but the catalog, so every read of a table's data files is refused, and a WARN at startup says so (before 0.6.3 unset meant `s3://`, every bucket the S3 key reaches). The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` as an exact URL in `allowed_paths`. See [Security](#security) |
 | `LOAD_EXTENSIONS`       |                 | Comma-separated extensions the main instance loads at boot, from `EXTENSION_DIR`, before its lockdown. Nothing can be installed, loaded or autoloaded afterwards. `iceberg`, `httpfs` and `avro` are loaded without being named when `ICEBERG_ENDPOINT` is set |
 | `UNRESTRICTED_ENGINE`   | `false`         | `true`/`1` turns the main instance's lockdown off, as before 0.6: every read-write client can then read the server's credentials and any file or URL the process reaches, load extensions and `SET` anything. Only for a server whose every client is as trusted as its operator |
 | `AUTH_READONLY_TOKENS`  |                 | Comma-separated bearer tokens whose every request is read-only (see [Read-only sessions](#read-only-sessions)). Setting it turns read-only sessions on. A token in both this and `AUTH_TOKENS` is read-only |
@@ -157,7 +157,7 @@ passes only files.
 | `READ_ONLY_ICEBERG_CLIENT_ID`, `READ_ONLY_ICEBERG_CLIENT_SECRET` | the main client | The read-only instance's own OAuth2 client for the catalog, with the same token endpoint (`ICEBERG_OAUTH2_URI`). Give it a principal the catalog lets read and nothing else, so that the catalog refuses the read-only instance's writes too, not only DuckDB. Both or neither, and not without `ICEBERG_ENDPOINT` (either refuses startup); ignored with a warning while read-only sessions are off. It limits the catalog only: with `S3_ENDPOINT` set the instance still reads storage with the main S3 key. Rotating it needs a restart once the instance is up; while it is failing to boot, each retry reads the `_FILE` form again, so a corrected Secret is picked up without one |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
 | `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
-| `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` (if set) as an exact URL in `allowed_paths` |
+| `READ_ONLY_ALLOWED_DIRECTORIES` | none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must name the warehouse, e.g. `s3://warehouse/`. Unset or empty = nothing but the catalog, with a WARN at startup (before 0.6.3 unset meant `s3://`). The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` (if set) as an exact URL in `allowed_paths` |
 | `TEMP_DIRECTORY`        |                 | DuckDB `temp_directory`. Without it an in-memory engine errors on larger-than-memory operations instead of spilling to disk |
 | `TEMP_DIRECTORY_MAX_MIB` |              | Most that queries may spill to `TEMP_DIRECTORY`, in MiB. A query that needs more fails and the server keeps running. Set it below the size of the volume. With read-only sessions on, that instance gets a quarter of it. Default: 90% of the free disk |
 | `LOG_LEVEL`             | `INFO`          | Log level: DEBUG, INFO, WARN, ERROR. `DEBUG` also puts SQL text on logs and spans                                      |
@@ -672,7 +672,8 @@ be treated as read by them, and rotated when one of them leaves.
 
 **The main instance's lockdown.** After booting (extensions, the server's
 secrets, the catalog attached), the main instance sets `allowed_directories`
-(`ALLOWED_DIRECTORIES`: the warehouse, plus the catalog endpoint), `allowed_paths`
+(`ALLOWED_DIRECTORIES`: the warehouse, plus the catalog endpoint; unset, only
+the catalog), `allowed_paths`
 (the OAuth2 token URL), `enable_external_access = false` and
 `lock_configuration = true`, all instance-wide and one-way. Verified against
 Lakekeeper + S3 in `test/iceberg_locked_test.go` and on a bare instance in
@@ -709,6 +710,14 @@ Lakekeeper + S3 in `test/iceberg_locked_test.go` and on a bare instance in
 - see a secret in clear: `duckdb_secrets()` is redacted, `redact := false`
   refused, and `current_setting('s3_secret_access_key')` is empty because no
   `AWS_*` variable is left for DuckDB to copy.
+
+Persistent secrets (`~/.duckdb/stored_secrets`) are off on every instance,
+`UNRESTRICTED_ENGINE` included: none is loaded at startup, so a secret file
+planted in the server's home directory has no effect, and `CREATE PERSISTENT
+SECRET` fails. The secret manager is started during boot, after which DuckDB
+refuses `SET allow_persistent_secrets` and `SET secret_directory`, so an
+unrestricted client cannot turn persistence back on either
+(`internal/engine/persistent_secrets_test.go`).
 
 What still works: reads and writes of the lake through the catalog (`CREATE
 TABLE`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE … AS`, `DROP`, schemas,
@@ -751,8 +760,8 @@ files and `http(s)://` URLs; any S3 path outside `allowed_directories`;
   anything read-only specific.
 - Within `allowed_directories`, DuckDB itself permits raw reads *and writes*
   of objects. The parser check is what stops `read_parquet('s3://…')`,
-  `FROM 's3://…'` and `COPY … TO` there; with the default `s3://` that is every
-  bucket the S3 credential reaches. Narrow `READ_ONLY_ALLOWED_DIRECTORIES` to
+  `FROM 's3://…'` and `COPY … TO` there; with `s3://` listed that is every
+  bucket the S3 credential reaches. Keep `READ_ONLY_ALLOWED_DIRECTORIES` to
   the warehouse bucket to shrink what a parser-check gap could expose.
 - Call any scalar function not on the short denylist. The table-function
   allowlist and the scalar denylist in `internal/sqlguard/readonly.go` are the
@@ -815,8 +824,14 @@ A Helm chart is included at `helm/duckflight/`:
 ```bash
 helm install my-tenant helm/duckflight/ \
   --set iceberg.endpoint=https://catalog.example.com/v1 \
-  --set iceberg.warehouse=my_warehouse
+  --set iceberg.warehouse=my_warehouse \
+  --set 'engine.allowedDirectories={s3://my-bucket/}' \
+  --set 'readOnly.allowedDirectories={s3://my-bucket/}'
 ```
+
+The allowlists are required for the lake: without `engine.allowedDirectories`
+(or `engine.warehouseBucketSecret`) the server reaches the catalog but refuses
+every table's data files, and says so in a WARN at startup.
 
 The chart includes: Deployment, Service, HPA, Gateway API GRPCRoute, and Envoy Gateway BackendTrafficPolicy for consistent-hash routing on the `authorization` header.
 

@@ -75,8 +75,7 @@ func (s *IcebergSuite) SetupSuite() {
 		// The main instance is locked down too (the default), confined to
 		// the warehouse bucket.
 		AllowedDirectories: []string{"s3://" + minioBucket + "/"},
-		// Read-only sessions on, confined to the warehouse bucket — the
-		// narrowed allowlist the README recommends over the s3:// default.
+		// Read-only sessions on, confined to the warehouse bucket as well.
 		ReadOnly: &config.ReadOnlyConfig{
 			PoolSize:           2,
 			AllowedDirectories: []string{"s3://" + minioBucket + "/"},

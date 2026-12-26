@@ -70,9 +70,9 @@ type Config struct {
 	// AllowedDirectories are the only path/URL prefixes the locked-down main
 	// instance may read or write once external access is off (DuckDB's
 	// allowed_directories): the warehouse, for Iceberg data and metadata
-	// files. nil means ["s3://"] when an Iceberg catalog is configured and
-	// nothing otherwise; narrow it to the warehouse bucket
-	// ("s3://warehouse/"). The catalog endpoint is always added, and an
+	// files, e.g. "s3://warehouse/". nil or empty means nothing but the
+	// catalog (before 0.6.3, nil meant every S3 path), so the lake's data
+	// files are refused until the warehouse is named. The catalog endpoint is always added, and an
 	// OAuth2 token URI to allowed_paths. Local directories may be listed
 	// too, for a server that serves local files. Ignored when Unrestricted.
 	AllowedDirectories []string
@@ -103,9 +103,8 @@ type ReadOnlyConfig struct {
 	// AllowedDirectories are the only paths/URL prefixes the read-only
 	// instance may open once external access is disabled (DuckDB's
 	// allowed_directories). Iceberg metadata and data files are read through
-	// it, so it must cover the warehouse location. nil means ["s3://"] when
-	// an Iceberg catalog is configured and nothing otherwise; narrow it to
-	// the warehouse bucket (e.g. "s3://warehouse/") where possible. The
+	// it, so it must name the warehouse (e.g. "s3://warehouse/"). nil or
+	// empty means nothing but the catalog, as for the main instance. The
 	// Iceberg catalog endpoint is always added to it, and the OAuth2 token
 	// URI, if set, to allowed_paths as that exact URL.
 	AllowedDirectories []string

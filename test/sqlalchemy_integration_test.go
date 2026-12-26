@@ -137,6 +137,8 @@ func (s *SQLAlchemySuite) SetupSuite() {
 		S3SecretKey:      minioPassword,
 		S3Region:         "local-01",
 		S3URLStyle:       "path",
+		// The warehouse bucket; unset would refuse every data file.
+		AllowedDirectories: []string{"s3://" + minioBucket + "/"},
 	})
 	s.Require().NoError(err)
 	s.lakeServer = flight.NewServerWithMiddleware(middlewares)

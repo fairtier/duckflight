@@ -127,6 +127,8 @@ services:
       S3_SECRET_KEY: "minio-root-password"
       S3_REGION: "local-01"
       S3_URL_STYLE: "path"
+      # The warehouse bucket only; unset, the engine may open no data file.
+      ALLOWED_DIRECTORIES: "s3://warehouse/"
     ports:
       - "31337:31337"
       - "9090:9090"

@@ -25,11 +25,30 @@ jobs:
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
-      - name: Set chart version from tag
+      # The chart is published as committed, never rewritten from the tag:
+      # Chart.yaml's version must be the tag, and its appVersion an image
+      # tag (v<appVersion>) on this same commit, so the chart and the image
+      # it names come from one commit. Push the image tag first, or both
+      # tags in one push (`git push origin v0.6.3 helm/v0.0.22`).
+      - name: Check Chart.yaml version and appVersion against the tags
         run: |
-          VERSION="${GITHUB_REF_NAME#helm/v}"
-          yq -i ".version = \"${VERSION}\"" helm/duckflight/Chart.yaml
-          yq -i ".appVersion = \"${VERSION}\"" helm/duckflight/Chart.yaml
+          tag="${GITHUB_REF_NAME#helm/v}"
+          chart="$(yq '.version' helm/duckflight/Chart.yaml)"
+          app="$(yq '.appVersion' helm/duckflight/Chart.yaml)"
+          if [ "$chart" != "$tag" ]; then
+            echo "::error file=helm/duckflight/Chart.yaml::version is '$chart', the tag is '$GITHUB_REF_NAME': set version to $tag before tagging"
+            exit 1
+          fi
+          # The last line is the peeled commit of an annotated tag.
+          image_commit="$(git ls-remote origin "refs/tags/v$app" "refs/tags/v$app^{}" | tail -n1 | cut -f1)"
+          if [ -z "$image_commit" ]; then
+            echo "::error file=helm/duckflight/Chart.yaml::appVersion is '$app', but there is no tag v$app: push the image tag on this commit first"
+            exit 1
+          fi
+          if [ "$image_commit" != "$GITHUB_SHA" ]; then
+            echo "::error file=helm/duckflight/Chart.yaml::tag v$app is on $image_commit, this chart is $GITHUB_SHA: the chart's appVersion must be the image released from the same commit"
+            exit 1
+          fi
 
       - name: Helm package
         run: helm package helm/duckflight/

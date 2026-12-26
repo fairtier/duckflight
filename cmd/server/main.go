@@ -165,15 +165,9 @@ func run() error {
 		Unrestricted:           envBool("UNRESTRICTED_ENGINE"),
 		LoadExtensions:         parseCSV(os.Getenv("LOAD_EXTENSIONS")),
 	}
-	// Unset keeps the default (s3:// with Iceberg); set-but-empty means no
-	// allowlist at all, so the instance can open no file or URL but the
-	// catalog.
-	if v, ok := os.LookupEnv("ALLOWED_DIRECTORIES"); ok {
-		cfg.AllowedDirectories = parseCSV(v)
-		if cfg.AllowedDirectories == nil {
-			cfg.AllowedDirectories = []string{}
-		}
-	}
+	// Unset and empty are the same: the instance can open no file or URL but
+	// the catalog (logAllowlists warns at startup).
+	cfg.AllowedDirectories = parseCSV(os.Getenv("ALLOWED_DIRECTORIES"))
 
 	// Read-only sessions: on when a read-only credential is configured, or
 	// explicitly (for callers that only self-restrict with the header).
@@ -188,14 +182,8 @@ func run() error {
 		ro := &config.ReadOnlyConfig{
 			PoolSize: roPoolSize,
 		}
-		// Unset keeps the default (s3:// with Iceberg); set-but-empty means
-		// no allowlist at all, so the instance can open no file or URL.
-		if v, ok := os.LookupEnv("READ_ONLY_ALLOWED_DIRECTORIES"); ok {
-			ro.AllowedDirectories = parseCSV(v)
-			if ro.AllowedDirectories == nil {
-				ro.AllowedDirectories = []string{}
-			}
-		}
+		// Unset and empty are the same, as for ALLOWED_DIRECTORIES.
+		ro.AllowedDirectories = parseCSV(os.Getenv("READ_ONLY_ALLOWED_DIRECTORIES"))
 		cfg.ReadOnly = ro
 	}
 	if err := setReadOnlyCatalogClient(cfg, secrets); err != nil {
@@ -333,6 +321,7 @@ func run() error {
 
 	// One unambiguous line about the security posture, so an open server is
 	// never something you have to infer from a missing log entry.
+	logAllowlists(slog.Default(), cfg)
 	if cfg.Unrestricted {
 		slog.Warn("UNRESTRICTED ENGINE (UNRESTRICTED_ENGINE=true) — every read-write client can read the server's credentials and any file or URL the process reaches, and change any setting")
 	}
