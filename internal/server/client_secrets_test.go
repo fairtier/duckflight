@@ -92,9 +92,9 @@ func TestClientSecretsRefused(t *testing.T) {
 	// policy errs on refusing.
 	_, err = cl.ExecuteUpdate(ctx, "CREATE TABLE secret (a INT)")
 	denied(t, err, "CREATE TABLE secret")
-	// Reads and DML that only name it still run.
 	_, err = cl.ExecuteUpdate(ctx, "CREATE TABLE notes (secret VARCHAR)")
 	require.Error(t, err, "the word in DDL is refused")
+	// Reads and DML that only name it still run.
 	_, err = cl.ExecuteUpdate(ctx, "CREATE TABLE notes (s VARCHAR)")
 	require.NoError(t, err)
 	_, err = cl.ExecuteUpdate(ctx, "INSERT INTO notes VALUES ('secret')")
@@ -118,4 +118,26 @@ func TestClientSecretsUnrestricted(t *testing.T) {
 	got, err := queryString(ctx, cl, "SELECT count(*) FROM duckdb_secrets() WHERE name = 'x'")
 	require.NoError(t, err)
 	require.Equal(t, "1", got)
+}
+
+// TestClientAttachRefused: on the locked-down main instance a client cannot
+// ATTACH or DETACH. An ATTACH that names no secret picks the server's by type,
+// and attachments are instance-wide.
+func TestClientAttachRefused(t *testing.T) {
+	cl := newSecretsTestClient(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, q := range []string{
+		"ATTACH ':memory:' AS scratch",
+		"attach/**/':memory:'",
+		"DETACH memory",
+		"SELECT 1; ATTACH ':memory:' AS scratch",
+		"ATTACH IF NOT EXISTS 'w' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:1/catalog')",
+	} {
+		_, err := cl.ExecuteUpdate(ctx, q)
+		require.Equal(t, codes.PermissionDenied, status.Code(err), "%q: %v", q, err)
+	}
+	got, err := queryString(ctx, cl, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'scratch'")
+	require.NoError(t, err)
+	require.Equal(t, "0", got)
 }

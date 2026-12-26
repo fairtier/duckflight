@@ -159,8 +159,7 @@ and `COPY … TO` reached any bucket the key did. The first connection boots
 everything (all SETs, explicit `INSTALL`/`LOAD` of iceberg, httpfs, avro and
 `LOAD_EXTENSIONS` — nothing autoloads afterwards —, secrets, ATTACH, then
 `hardenSQL` with `ALLOWED_DIRECTORIES` + the catalog); every later connection
-re-runs only the ATTACH (`IF NOT EXISTS`, so a client's `DETACH lake` heals with
-the next connection) and the best-effort CREATE SCHEMA/USE, never a SET, which
+re-runs only the ATTACH (`IF NOT EXISTS`) and the best-effort CREATE SCHEMA/USE, never a SET, which
 the lock refuses. Empirics on DuckDB 2.0.1, pinned by
 `internal/engine/locked_test.go` and `test/iceberg_locked_test.go`: once
 external access is off DuckDB itself refuses `SET enable_external_access`,
@@ -175,7 +174,11 @@ own requests through the client's proxy (measured), so
 `checkClientStatement` refuses any non-SELECT/DML statement containing the word
 `SECRET`: DuckDB types CREATE SECRET as CREATE and the guard instance cannot
 prepare it without the type's extension, so a keyword match is the only sound
-test (it over-refuses `CREATE TABLE secret`). `duckdb_extensions()` fails on a
+test (it over-refuses `CREATE TABLE secret`). ATTACH/DETACH are refused the
+same way: an `ATTACH 'other_wh' AS x (TYPE iceberg, ENDPOINT '<our catalog>')`
+naming no secret picks the server's iceberg secret by type (found in review,
+reproduced), and attachments are instance-wide, so a client could replace
+`lake` for everyone. `duckdb_extensions()` fails on a
 locked instance (it lists the extension directory). Credentials: env vars stay
 in `/proc/self/environ` after `os.Unsetenv` (it edits libc's list, not the
 kernel's copy), so the chart passes `<NAME>_FILE` paths

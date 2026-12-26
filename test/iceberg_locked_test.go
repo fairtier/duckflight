@@ -45,6 +45,14 @@ func (s *IcebergSuite) TestIcebergMain_EscapesClosed() {
 		"ATTACH '/tmp/x.duckdb' AS x",
 		"ATTACH 's3://some-other-bucket/x.duckdb' AS x",
 		"ATTACH 'demo' AS other (TYPE iceberg, ENDPOINT 'http://127.0.0.1:1/catalog', AUTHORIZATION_TYPE 'none')",
+		// The same catalog: an ATTACH that names no secret would use the
+		// server's, and reach every warehouse its catalog client sees.
+		"ATTACH '" + warehouseName + "' AS other (TYPE iceberg, ENDPOINT '" + s.lake.catalogURL + "')",
+		"ATTACH 'another_warehouse' AS other (TYPE iceberg, ENDPOINT '" + s.lake.catalogURL + "', AUTHORIZATION_TYPE 'none')",
+		// Replacing the lake, instance-wide, for every client.
+		"DETACH lake",
+		"USE memory.main; DETACH lake; ATTACH 'another_warehouse' AS lake (TYPE iceberg, ENDPOINT '" + s.lake.catalogURL + "')",
+		"ATTACH ':memory:' AS scratch",
 		// Settings that would undo the lockdown or redirect traffic.
 		"SET enable_external_access = true",
 		"SET allowed_directories = ['/']",
@@ -106,7 +114,7 @@ func (s *IcebergSuite) TestIcebergMain_EditorWritesWork() {
 		"CREATE TABLE lake.editor_ns.t AS SELECT 1 AS i",
 		"DROP TABLE lake.editor_ns.t",
 		"CREATE TEMP TABLE editor_tmp AS SELECT 1 AS i",
-		"ATTACH ':memory:' AS scratch",
+		"CREATE TABLE memory.main.editor_scratch AS SELECT 1 AS i",
 	} {
 		_, err := s.client.ExecuteUpdate(ctx, q)
 		s.Require().NoError(err, q)
@@ -128,10 +136,6 @@ func (s *IcebergSuite) TestIcebergMain_EditorWritesWork() {
 		s.Equal(want, got, q)
 	}
 
-	// A client's DETACH of the lake lasts until the next connection is
-	// booted, which attaches it again.
-	_, err = s.client.ExecuteUpdate(ctx, "USE memory.main; DETACH lake")
-	s.Require().NoError(err)
 	got, err := s.query(s.client, "SELECT count(*) FROM lake.default.editor_t")
 	s.Require().NoError(err)
 	s.Equal("3", got)

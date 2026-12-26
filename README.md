@@ -99,8 +99,10 @@ All configuration is via environment variables. Each credential —
 `AUTH_TOKENS`, `AUTH_READONLY_TOKENS`, `AUTH_USERS`, `AUTH_JWT_SECRET`,
 `ICEBERG_CLIENT_ID`, `ICEBERG_CLIENT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` —
 can instead be given as `<NAME>_FILE`, the path of a file holding it (a
-mounted Kubernetes or Docker secret; one trailing newline is dropped, a missing
-file reads as unset, setting both forms refuses startup). Prefer the file: what
+mounted Kubernetes or Docker secret; one trailing newline is dropped; a missing
+file reads as unset for the `AUTH_*` settings and refuses startup for the
+others; setting both forms refuses startup, an empty variable counting as
+unset). Prefer the file: what
 is in a process's environment at start stays readable in `/proc/self/environ`
 for its whole life, whatever the process unsets. The server removes the
 variables and every `AWS_*` variable from its environment before DuckDB starts
@@ -311,7 +313,7 @@ counts refusals by `limit` (`principal`, `auth_failure`).
 ### Sessions: when a client needs cookies
 
 A session is one DuckDB connection of the client's own. It keeps temporary
-tables, `USE`, `SET VARIABLE` (and `SET`, on an [unrestricted](#security) server)
+tables, `USE`, `SET VARIABLE` (and `SET` and `ATTACH`, on an [unrestricted](#security) server)
 and a SQL `BEGIN` from one statement to the next. The server
 knows a client by its login (`AUTH_USERS`: user and password) or, with a token
 (`AUTH_TOKENS`, OIDC), by the session cookie `arrow_flight_session_id` that it
@@ -660,9 +662,14 @@ Lakekeeper + S3 in `test/iceberg_locked_test.go` and on a bare instance in
   another bucket or a URL, `EXPORT DATABASE`, `read_parquet` of another bucket,
   `read_csv('http://…')`;
 - `INSTALL`, `LOAD` or autoload an extension;
-- `ATTACH` a local file, an object outside the warehouse, or another catalog
-  (`ATTACH … (TYPE iceberg, ENDPOINT 'http://elsewhere')` is refused because the
-  REST catalog's requests are checked against the allowlist too);
+- `ATTACH` or `DETACH` anything. The engine alone refuses a local file, an
+  object outside the warehouse and another catalog endpoint, but not another
+  warehouse of the same catalog, and an `ATTACH … (TYPE iceberg)` that names no
+  secret uses the server's own; attachments are also instance-wide, so a
+  `DETACH lake` and a new `ATTACH … AS lake` would change the lake for every
+  client. The server therefore refuses any statement other than
+  `SELECT`/`INSERT`/`UPDATE`/`DELETE`/transaction control that contains the
+  word `ATTACH` or `DETACH`, like the secret statements below;
 - change any setting: `SET`/`RESET`/`PRAGMA` and the table functions that set
   things (`enable_profiling()`, `enable_logging()`), so neither
   `allowed_directories`, nor `temp_directory`, nor `http_proxy` (which would send
@@ -681,12 +688,11 @@ Lakekeeper + S3 in `test/iceberg_locked_test.go` and on a bare instance in
 
 What still works: reads and writes of the lake through the catalog (`CREATE
 TABLE`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE … AS`, `DROP`, schemas,
-transactions, `iceberg_snapshots`), temp and in-memory tables, `USE`,
-`ATTACH ':memory:'`, bulk ingest, spilling to `TEMP_DIRECTORY`. A client's
-`DETACH lake` lasts until the next connection boots, which attaches it again.
+transactions, `iceberg_snapshots`), temp and in-memory tables (`memory.main`),
+`USE`, `SET VARIABLE`, bulk ingest, spilling to `TEMP_DIRECTORY`.
 
 What a client loses, on purpose: `SET` of anything, `TimeZone` included (the
-server's settings apply), extensions other than the loaded ones, local files and
+server's settings apply), `ATTACH`/`DETACH`, extensions other than the loaded ones, local files and
 URLs outside `ALLOWED_DIRECTORIES`, `duckdb_extensions()` (it lists the
 extension directory, which is not allowed). A server that needs any of that
 for clients it trusts like itself sets `UNRESTRICTED_ENGINE`.

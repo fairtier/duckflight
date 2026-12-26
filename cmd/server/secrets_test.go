@@ -27,7 +27,7 @@ func TestLoadSecrets(t *testing.T) {
 	}
 	t.Setenv("ICEBERG_CLIENT_SECRET_FILE", file)
 	t.Setenv("AUTH_TOKENS", "from-env")
-	t.Setenv("S3_SECRET_KEY_FILE", filepath.Join(dir, "missing"))
+	t.Setenv("AUTH_USERS_FILE", filepath.Join(dir, "missing"))
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
 	t.Setenv("AWS_ACCESS_KEY_ID", "aws-id")
 
@@ -41,8 +41,8 @@ func TestLoadSecrets(t *testing.T) {
 	if got["AUTH_TOKENS"] != "from-env" {
 		t.Errorf("AUTH_TOKENS = %q", got["AUTH_TOKENS"])
 	}
-	if got["S3_SECRET_KEY"] != "" {
-		t.Errorf("a missing _FILE must read as unset, got %q", got["S3_SECRET_KEY"])
+	if got["AUTH_USERS"] != "" {
+		t.Errorf("a missing AUTH_* _FILE must read as unset, got %q", got["AUTH_USERS"])
 	}
 	// Nothing DuckDB could pick up stays in the environment.
 	for _, kv := range os.Environ() {
@@ -68,5 +68,27 @@ func TestLoadSecretsUnreadableFile(t *testing.T) {
 	_, err := loadSecrets()
 	if err == nil {
 		t.Fatal("reading a directory as a secret file succeeded")
+	}
+}
+
+func TestLoadSecretsMissingCatalogFile(t *testing.T) {
+	clearSecretEnv(t)
+	t.Setenv("ICEBERG_CLIENT_SECRET_FILE", filepath.Join(t.TempDir(), "missing"))
+	if _, err := loadSecrets(); err == nil {
+		t.Fatal("a missing catalog credential file was taken as unset")
+	}
+}
+
+func TestLoadSecretsEmptyVariableIsUnset(t *testing.T) {
+	clearSecretEnv(t)
+	file := filepath.Join(t.TempDir(), "s")
+	if err := os.WriteFile(file, []byte("v"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTH_TOKENS", "")
+	t.Setenv("AUTH_TOKENS_FILE", file)
+	got, err := loadSecrets()
+	if err != nil || got["AUTH_TOKENS"] != "v" {
+		t.Fatalf("got %q, %v", got["AUTH_TOKENS"], err)
 	}
 }

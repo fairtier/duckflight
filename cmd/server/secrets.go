@@ -39,9 +39,11 @@ var secretEnvNames = []string{
 // configuration locked (DuckDB 2.0.1). DuckFlight itself reads none of them:
 // its storage credentials are S3_*. It must run before the engine starts.
 //
-// A missing _FILE reads as unset, like an optional secretKeyRef: the setting
-// that needs it then fails as it would without it. Any other read error, and
-// setting both forms, is a configuration error.
+// For the AUTH_* settings a missing _FILE reads as unset, like the optional
+// keys of the auth Secret: without any credential the server refuses to start.
+// For the catalog and storage credentials a missing file is an error, as a
+// missing key of a required Secret was. Any other read error, and setting
+// both forms (an empty variable counts as unset), is a configuration error.
 func loadSecrets() (map[string]string, error) {
 	out := make(map[string]string, len(secretEnvNames))
 	for _, name := range secretEnvNames {
@@ -62,6 +64,7 @@ func loadSecrets() (map[string]string, error) {
 func secretValue(name string) (string, error) {
 	path, fromFile := os.LookupEnv(name + "_FILE")
 	value, fromEnv := os.LookupEnv(name)
+	fromEnv = fromEnv && value != ""
 	_ = os.Unsetenv(name)
 	switch {
 	case fromFile && fromEnv:
@@ -72,7 +75,7 @@ func secretValue(name string) (string, error) {
 		return "", nil
 	}
 	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && strings.HasPrefix(name, "AUTH_") {
 		return "", nil
 	}
 	if err != nil {

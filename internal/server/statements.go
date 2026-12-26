@@ -151,6 +151,16 @@ var errClientSecrets = status.Error(codes.PermissionDenied,
 // "secret" as a name, a string or in a comment matches too.
 var secretKeyword = regexp.MustCompile(`(?i)\bsecret\b`)
 
+// errClientAttach is the refusal for client ATTACH/DETACH on a locked-down
+// instance.
+var errClientAttach = status.Error(codes.PermissionDenied,
+	"ATTACH and DETACH are managed by the server and cannot be issued by clients "+
+		"(a statement other than SELECT/INSERT/UPDATE/DELETE that contains the word ATTACH or DETACH is refused)")
+
+// attachKeyword finds the ATTACH and DETACH keywords, on the same reasoning
+// as [secretKeyword].
+var attachKeyword = regexp.MustCompile(`(?i)\b(attach|detach)\b`)
+
 // checkClientStatement applies the statement policy to client SQL whose
 // statement type the serving connection already reported as stmtType.
 //
@@ -168,6 +178,14 @@ var secretKeyword = regexp.MustCompile(`(?i)\bsecret\b`)
 // transaction control, scripts included, is refused when it contains the
 // word, which errs on the side of refusing CREATE TABLE secret (…). The hot
 // path never pays for it.
+//
+// ATTACH and DETACH are refused the same way. An ATTACH that names no secret
+// still uses the server's: DuckDB picks the iceberg secret by type, so
+// `ATTACH 'other_warehouse' AS x (TYPE iceberg, ENDPOINT '<the catalog>')`
+// reaches every warehouse the server's catalog client may see, and attached
+// databases are instance-wide, so `DETACH lake` followed by such an ATTACH AS
+// lake would replace the lake for every client. The server's own ATTACH runs at
+// connection boot, outside this check.
 //
 // Then REJECT_CLIENT_EXTENSIONS:
 //
@@ -193,6 +211,9 @@ func (s *DuckFlightSQLServer) checkClientStatement(query string, stmtType duckdb
 	}
 	if s.lockedDown && secretKeyword.MatchString(query) {
 		return errClientSecrets
+	}
+	if s.lockedDown && attachKeyword.MatchString(query) {
+		return errClientAttach
 	}
 	if !s.rejectClientExtensions {
 		return nil
