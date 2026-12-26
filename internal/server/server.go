@@ -5,7 +5,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -42,10 +41,11 @@ const (
 type DuckFlightSQLServer struct {
 	flightsql.BaseServer
 
-	// rw is the main DuckDB instance; ro the hardened read-only one, nil
-	// unless read-only sessions are enabled. See [plane].
+	// rw is the main DuckDB instance. roBoot holds the hardened read-only
+	// one, nil unless read-only sessions are enabled; its plane may come up
+	// after the server does. See [plane] and [readOnlyBoot].
 	rw               *plane
-	ro               *plane
+	roBoot           *readOnlyBoot
 	preparedStmts    sync.Map // handle string -> *preparedStatement
 	openTransactions sync.Map // handle string -> *txnState
 	queryTimeout     time.Duration
@@ -108,17 +108,6 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 		}
 	}
 
-	// Booted after the main instance, which creates lake."default" for the
-	// read-only instance's USE to find.
-	var roEng *engine.Engine
-	if cfg.ReadOnly != nil {
-		if roEng, err = engine.NewReadOnlyEngine(cfg); err != nil {
-			guard.Close()
-			_ = eng.Close()
-			return nil, fmt.Errorf("read-only engine: %w", err)
-		}
-	}
-
 	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
 
 	srv := &DuckFlightSQLServer{
@@ -133,15 +122,11 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 		lockedDown:             !cfg.Unrestricted,
 		guard:                  guard,
 	}
-	if roEng != nil {
-		srv.ro = &plane{engine: roEng, sessions: session.NewManager(roEng.Pool, resourceTTL), readOnly: true}
-	}
-	srv.gauges = registerServerGauges(srv)
 	srv.Alloc = memory.DefaultAllocator
 	srv.roInfo.Alloc = memory.DefaultAllocator
 	srv.tracker.StartCleanup(cleanupCtx)
 	srv.startResourceCleanup(cleanupCtx)
-	for _, p := range srv.planes() {
+	startPlane := func(p *plane) {
 		p.sessions.StartReaper(cleanupCtx)
 		if cfg.ReconcileSQLPath != "" {
 			// Secrets are per instance, so rotation must reach both. On the
@@ -151,6 +136,16 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 			engine.NewReconciler(p.engine, cfg.ReconcileSQLPath).Start(cleanupCtx)
 		}
 	}
+	startPlane(srv.rw)
+	// Booted after the main instance, which creates lake."default" for the
+	// read-only instance's USE to find. A read-only instance that cannot boot
+	// does not stop the server: the main instance serves, read-only requests
+	// answer Unavailable, and the boot is retried until it works.
+	if cfg.ReadOnly != nil {
+		srv.roBoot = startReadOnly(cleanupCtx, cfg, resourceTTL, engine.NewReadOnlyEngine, startPlane)
+	}
+	// After roBoot is set: the gauges' callback reads it.
+	srv.gauges = registerServerGauges(srv)
 	registerSqlInfo(srv)
 
 	globalEngine = eng
@@ -159,10 +154,12 @@ func New(cfg *config.Config) (*DuckFlightSQLServer, error) {
 
 // planes returns the server's planes, the main one first.
 func (s *DuckFlightSQLServer) planes() []*plane {
-	if s.ro == nil {
-		return []*plane{s.rw}
+	if s.roBoot != nil {
+		if ro, err := s.roBoot.current(); err == nil {
+			return []*plane{s.rw, ro}
+		}
 	}
-	return []*plane{s.rw, s.ro}
+	return []*plane{s.rw}
 }
 
 // DoGetSqlInfo answers from the read-only registration for a read-only
@@ -482,8 +479,15 @@ func (s *DuckFlightSQLServer) Close() error {
 	s.closeOnce.Do(func() {
 		s.gauges.stop()
 		s.stopCleanup()
+		ps := []*plane{s.rw}
+		if s.roBoot != nil {
+			// No boot after this; a plane that booted is closed here.
+			if ro := s.roBoot.close(); ro != nil {
+				ps = append(ps, ro)
+			}
+		}
 		var errs []error
-		for _, p := range s.planes() {
+		for _, p := range ps {
 			p.sessions.CloseAll()
 			errs = append(errs, p.engine.Close())
 		}
@@ -501,13 +505,17 @@ func (s *DuckFlightSQLServer) Engine() *engine.Engine {
 }
 
 // ReadOnlyEngine returns the read-only instance's engine, or nil when
-// read-only sessions are disabled. For tests that probe the instance below
-// the statement policy.
+// read-only sessions are disabled or the instance has not booted yet. For
+// tests that probe the instance below the statement policy.
 func (s *DuckFlightSQLServer) ReadOnlyEngine() *engine.Engine {
-	if s.ro == nil {
+	if s.roBoot == nil {
 		return nil
 	}
-	return s.ro.engine
+	ro, err := s.roBoot.current()
+	if err != nil {
+		return nil
+	}
+	return ro.engine
 }
 
 // OpenTransactionCount returns the number of currently open transactions.

@@ -628,6 +628,21 @@ A read-only request:
    read-write request began, and gets `SqlInfoFlightSqlServerReadOnly = true`
    (and no DDL/ingestion support) from `GetSqlInfo`.
 
+**If the read-only instance cannot boot** (its catalog client is refused, the
+catalog is down, a credential is wrong), the server starts anyway and the main
+instance serves. Read-only requests are answered `Unavailable` ("read-only
+engine is not available yet", with the number of failed attempts; the cause
+is in the server log, not in the answer), and the boot is retried in the
+background, every 5 seconds at first and doubling up to every 5 minutes, until
+it works: no restart is needed once the cause is gone. Each failure is a WARN
+log line; `duckflight_read_only_available` says whether the instance is up
+(0/1), `duckflight_read_only_boot_failures_total` counts the failures, and the gRPC health service
+`duckflight.ReadOnly` is `NOT_SERVING` until the instance has booted. The
+server's own health status (the empty service name, which the chart's probes
+ask) reflects the main instance only: it is `SERVING` once the server has
+started, which needs the main instance to boot; a main instance that cannot
+boot still stops the server.
+
 A read-only request to a server without read-only sessions enabled is refused
 (`FailedPrecondition`), never served read-write. With no read-only setting at
 all, nothing changes: no second instance is started.
@@ -771,7 +786,9 @@ by default). Beyond query counts, durations and bytes there are per-result size
 and row counters, transaction and prepared-statement gauges, and the numbers
 that explain saturation: pool idle/capacity, how long acquiring a connection
 took, how many connections were recycled, how many could not be replaced yet, and how many sessions were
-created or evicted (and why — `closed`, `reaped`, `reclaimed`, `shutdown`).
+created or evicted (and why — `closed`, `reaped`, `reclaimed`, `shutdown`),
+and, with read-only sessions on, whether the read-only engine is up
+(`duckflight_read_only_available`) and how often it failed to boot.
 
 **Traces and logs** are exported when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; logs
 also always go to stderr. Spans cover the DuckDB execution and the result
@@ -909,6 +926,7 @@ internal/
     parameters.go      Parameter types described to clients (JDBC)
     transactions.go    BEGIN/COMMIT/ROLLBACK
     readonly.go        Read-only plane routing and statement policy
+    readonly_boot.go   Read-only engine boot, retried in the background until it works
     metadata.go        Catalog/schema/table/table-type endpoints
     primarykeys.go     Primary key metadata
     foreignkeys.go     Imported/exported keys, cross-reference
