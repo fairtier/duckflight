@@ -1,5 +1,7 @@
 package config
 
+import "time"
+
 // Config holds runtime configuration for the duckflight server.
 type Config struct {
 	// DuckDB resource limits
@@ -114,6 +116,17 @@ type ReadOnlyConfig struct {
 	// before. Both or neither; the token endpoint is the main one.
 	IcebergClientID     string
 	IcebergClientSecret string
+	// RetryInitial and RetryMax bound the wait between attempts to boot the
+	// read-only instance when it fails to boot: the server starts without
+	// it, and the wait doubles from RetryInitial up to RetryMax. 0 means 5s
+	// and 5m.
+	RetryInitial time.Duration
+	RetryMax     time.Duration
+	// RefreshCatalogClient, when set, reads the read-only client's id and
+	// secret again before each retried boot, so that a credential corrected
+	// after the server started (a mounted Secret the kubelet updates) is
+	// picked up without a restart.
+	RefreshCatalogClient func() (id, secret string, err error)
 }
 
 // CatalogClient is the OAuth2 client an instance signs in to the Iceberg

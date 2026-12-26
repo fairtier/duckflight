@@ -146,11 +146,36 @@ func buildServerGauges(meter metric.Meter, s *DuckFlightSQLServer) (*serverGauge
 		return nil, err
 	}
 
+	// Whether the read-only instance is serving (1) or still failing to boot
+	// (0), and how many boots failed. Observed only with read-only sessions
+	// on: without them there is no instance to be missing.
+	roUp, err := meter.Int64ObservableGauge("duckflight.read_only.available",
+		metric.WithDescription("1 when the read-only engine has booted and serves, 0 while read-only requests answer UNAVAILABLE."),
+	)
+	if err != nil {
+		return nil, err
+	}
+	roFailures, err := meter.Int64ObservableCounter("duckflight.read_only.boot_failures",
+		metric.WithDescription("Failed attempts to boot the read-only engine since the server started."),
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		o.ObserveInt64(txns, int64(s.OpenTransactionCount()))
 		o.ObserveInt64(stmts, int64(s.PreparedStatementCount()))
+		if s.roBoot != nil {
+			up, failures := s.roBoot.snapshot()
+			v := int64(0)
+			if up {
+				v = 1
+			}
+			o.ObserveInt64(roUp, v)
+			o.ObserveInt64(roFailures, failures)
+		}
 		return nil
-	}, txns, stmts)
+	}, txns, stmts, roUp, roFailures)
 	if err != nil {
 		return nil, err
 	}

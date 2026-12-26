@@ -38,10 +38,10 @@ func (s *DuckFlightSQLServer) planeFor(ctx context.Context) (*plane, error) {
 	if !auth.ReadOnlyFromContext(ctx) {
 		return s.rw, nil
 	}
-	if s.ro == nil {
+	if s.roBoot == nil {
 		return nil, errReadOnlyDisabled
 	}
-	return s.ro, nil
+	return s.roBoot.current()
 }
 
 // checkReadOnlySQL applies the read-only statement policy to query when the
@@ -52,8 +52,11 @@ func (s *DuckFlightSQLServer) checkReadOnlySQL(ctx context.Context, query string
 	if !auth.ReadOnlyFromContext(ctx) {
 		return nil
 	}
-	if s.ro == nil {
+	if s.roBoot == nil {
 		return errReadOnlyDisabled
+	}
+	if _, err := s.roBoot.current(); err != nil {
+		return err
 	}
 	err := s.guard.CheckReadOnly(ctx, query)
 	if err == nil {

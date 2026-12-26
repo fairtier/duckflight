@@ -43,6 +43,10 @@ const (
 	// shutdownGrace bounds how long in-flight RPCs get to finish before the
 	// server is stopped the hard way.
 	shutdownGrace = 20 * time.Second
+	// readOnlyHealthService is the gRPC health service that reports the
+	// read-only engine: SERVING once it has booted.
+	readOnlyHealthService = "duckflight.ReadOnly"
+
 	// maxConcurrentStreams caps the streams one connection may open. Health
 	// RPCs — including the streaming Watch — bypass auth, so without a cap an
 	// unauthenticated peer can pin a goroutine per stream indefinitely.
@@ -198,6 +202,9 @@ func run() error {
 		slog.Error("invalid configuration", slog.String("error", err.Error()))
 		return err
 	}
+	if cfg.ReadOnly != nil && cfg.ReadOnly.IcebergClientID != "" {
+		cfg.ReadOnly.RefreshCatalogClient = readOnlyCatalogClientRefresher()
+	}
 
 	// After the read-only settings: a percentage is shared between the two.
 	mainLimit, roLimit, err := config.ResolveMemoryLimits(envOr("MEMORY_LIMIT", "1GB"),
@@ -349,7 +356,22 @@ func run() error {
 	reflection.Register(server)
 
 	healthSrv := health.NewServer()
+	// The server's status ("", what the probes ask) is the main engine's: it
+	// is SERVING once New returned, and the read-only engine does not change
+	// it. The read-only engine has a service of its own, NOT_SERVING until it
+	// boots: a read-only engine that cannot boot (a refused catalog client, a
+	// catalog that is down) leaves the main one serving and is retried.
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	if ready := srv.ReadOnlyReady(); ready != nil {
+		healthSrv.SetServingStatus(readOnlyHealthService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+		go func() {
+			select {
+			case <-ready:
+				healthSrv.SetServingStatus(readOnlyHealthService, grpc_health_v1.HealthCheckResponse_SERVING)
+			case <-ctx.Done():
+			}
+		}()
+	}
 	grpc_health_v1.RegisterHealthServer(server, healthSrv)
 
 	addr := envOr("LISTEN_ADDR", "0.0.0.0:31337")

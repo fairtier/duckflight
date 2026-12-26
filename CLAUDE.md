@@ -80,6 +80,7 @@ internal/
     parameters.go            Parameter schema of prepared statements, and converting values bound in those types
     transactions.go          BeginTransaction, EndTransaction — bind to session conn when present, pool conn otherwise
     readonly.go              plane (engine + sessions) routing by identity, read-only statement check
+    readonly_boot.go         read-only plane that may boot after the server: retried with backoff, Unavailable until up, ReadOnlyReady()
     metadata.go              DoGetCatalogs, DoGetDBSchemas, DoGetTables, DoGetTableTypes
     primarykeys.go           DoGetPrimaryKeys via duckdb_constraints()
     foreignkeys.go           DoGetImportedKeys, DoGetExportedKeys, DoGetCrossReference

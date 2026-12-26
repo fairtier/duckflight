@@ -116,3 +116,37 @@ func setReadOnlyCatalogClient(cfg *config.Config, secrets map[string]string) err
 	cfg.ReadOnly.IcebergClientID, cfg.ReadOnly.IcebergClientSecret = id, secret
 	return nil
 }
+
+// readOnlyCatalogClientRefresher reads the read-only catalog client again
+// from its files, for a read-only engine whose boot is retried: a Secret
+// corrected after the start reaches it without a restart. Nil unless both
+// come from files; a value from the environment cannot change.
+func readOnlyCatalogClientRefresher() func() (id, secret string, err error) {
+	idPath := os.Getenv("READ_ONLY_ICEBERG_CLIENT_ID_FILE")
+	secretPath := os.Getenv("READ_ONLY_ICEBERG_CLIENT_SECRET_FILE")
+	if idPath == "" || secretPath == "" {
+		return nil
+	}
+	read := func(name, path string) (string, error) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			// The path and the cause, never the content.
+			return "", fmt.Errorf("%s_FILE: %w", name, err)
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
+	return func() (string, string, error) {
+		id, err := read("READ_ONLY_ICEBERG_CLIENT_ID", idPath)
+		if err != nil {
+			return "", "", err
+		}
+		secret, err := read("READ_ONLY_ICEBERG_CLIENT_SECRET", secretPath)
+		if err != nil {
+			return "", "", err
+		}
+		if id == "" || secret == "" {
+			return "", "", errors.New("READ_ONLY_ICEBERG_CLIENT_ID and READ_ONLY_ICEBERG_CLIENT_SECRET must be set together")
+		}
+		return id, secret, nil
+	}
+}
