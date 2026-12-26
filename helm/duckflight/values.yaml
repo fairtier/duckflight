@@ -146,6 +146,8 @@ readOnly:
   # else, so that the catalog refuses its writes too, not only DuckDB. ""
   # = the main client (iceberg.existingSecret), and the catalog lets the
   # read-only instance do whatever it lets the main one. The pod waits for it.
+  # It limits the catalog, not storage: with s3.existingSecret the instance
+  # still holds the main S3 key.
   icebergSecret: ""
 
 # The main, read-write DuckDB instance. Unless unrestricted, it is locked

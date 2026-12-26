@@ -42,7 +42,7 @@ func bootStatementSQL(t *testing.T, boot []bootStatement, label string) string {
 
 // TestCatalogClientPerInstance: the read-only instance signs in with its own
 // catalog client when it has one, the main instance always with its own, and
-// a read-only instance without one keeps the main client (as before 0.6.1).
+// a read-only instance without one keeps the main client, as before.
 func TestCatalogClientPerInstance(t *testing.T) {
 	cases := []struct {
 		name     string

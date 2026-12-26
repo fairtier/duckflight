@@ -127,8 +127,8 @@ spec:
               value: /etc/duckflight/secrets/iceberg/client-secret
             {{- end }}
             {{- if .Values.readOnly.icebergSecret }}
-            # The read-only instance's own catalog client: the server refuses
-            # to start without read-only sessions, or with a key missing.
+            # The read-only instance's own catalog client. A missing key
+            # refuses startup; without read-only sessions it is ignored.
             - name: READ_ONLY_ICEBERG_CLIENT_ID_FILE
               value: /etc/duckflight/secrets/readonly-iceberg/client-id
             - name: READ_ONLY_ICEBERG_CLIENT_SECRET_FILE

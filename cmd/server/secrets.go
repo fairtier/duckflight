@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -93,9 +94,11 @@ func secretValue(name string) (string, error) {
 
 // setReadOnlyCatalogClient gives the read-only instance its own catalog client
 // (READ_ONLY_ICEBERG_CLIENT_ID/SECRET), so that the catalog refuses its writes
-// too. Both or neither, and only with read-only sessions on: a client set for
-// an instance that does not run, or half of one, is a mistake to report rather
-// than a reason to fall back to the main instance's read-write client.
+// too. Both or neither: half a client is a mistake to report rather than a
+// reason to fall back to the main instance's read-write client. With read-only
+// sessions off it is ignored with a warning: no read-only instance runs, so
+// nothing can fall back, and the read-write engine must not go down because
+// an optional read-only token is missing.
 func setReadOnlyCatalogClient(cfg *config.Config, secrets map[string]string) error {
 	id, secret := secrets["READ_ONLY_ICEBERG_CLIENT_ID"], secrets["READ_ONLY_ICEBERG_CLIENT_SECRET"]
 	switch {
@@ -103,10 +106,12 @@ func setReadOnlyCatalogClient(cfg *config.Config, secrets map[string]string) err
 		return nil
 	case id == "" || secret == "":
 		return errors.New("READ_ONLY_ICEBERG_CLIENT_ID and READ_ONLY_ICEBERG_CLIENT_SECRET must be set together")
-	case cfg.ReadOnly == nil:
-		return errors.New("READ_ONLY_ICEBERG_CLIENT_ID is set but read-only sessions are off (no AUTH_READONLY_TOKENS, AUTH_READONLY_USERS or READ_ONLY_SESSIONS)")
 	case cfg.IcebergEndpoint == "":
 		return errors.New("READ_ONLY_ICEBERG_CLIENT_ID is set but ICEBERG_ENDPOINT is not")
+	}
+	if cfg.ReadOnly == nil {
+		slog.Warn("READ_ONLY_ICEBERG_CLIENT_ID is set but read-only sessions are off (no AUTH_READONLY_TOKENS, AUTH_READONLY_USERS or READ_ONLY_SESSIONS); ignored")
+		return nil
 	}
 	cfg.ReadOnly.IcebergClientID, cfg.ReadOnly.IcebergClientSecret = id, secret
 	return nil

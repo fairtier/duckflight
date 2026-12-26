@@ -109,6 +109,12 @@ func TestSetReadOnlyCatalogClient(t *testing.T) {
 		t.Fatalf("read-only client not set: %+v", cfg.ReadOnly)
 	}
 
+	// Without read-only sessions: ignored, and the server still starts.
+	off := &config.Config{IcebergEndpoint: "http://c/catalog"}
+	if err := setReadOnlyCatalogClient(off, both); err != nil || off.ReadOnly != nil {
+		t.Fatalf("read-only off: err=%v, ReadOnly=%v", err, off.ReadOnly)
+	}
+
 	cfg = ro()
 	if err := setReadOnlyCatalogClient(cfg, map[string]string{}); err != nil || cfg.ReadOnly.IcebergClientID != "" {
 		t.Fatalf("neither set: err=%v, client %q", err, cfg.ReadOnly.IcebergClientID)
@@ -119,10 +125,9 @@ func TestSetReadOnlyCatalogClient(t *testing.T) {
 		secrets map[string]string
 		want    string
 	}{
-		"id only":      {ro(), map[string]string{"READ_ONLY_ICEBERG_CLIENT_ID": "id"}, "set together"},
-		"secret only":  {ro(), map[string]string{"READ_ONLY_ICEBERG_CLIENT_SECRET": "s"}, "set together"},
-		"no read-only": {&config.Config{IcebergEndpoint: "http://c/catalog"}, both, "read-only sessions are off"},
-		"no catalog":   {&config.Config{ReadOnly: &config.ReadOnlyConfig{}}, both, "ICEBERG_ENDPOINT"},
+		"id only":     {ro(), map[string]string{"READ_ONLY_ICEBERG_CLIENT_ID": "id"}, "set together"},
+		"secret only": {ro(), map[string]string{"READ_ONLY_ICEBERG_CLIENT_SECRET": "s"}, "set together"},
+		"no catalog":  {&config.Config{ReadOnly: &config.ReadOnlyConfig{}}, both, "ICEBERG_ENDPOINT"},
 	} {
 		err := setReadOnlyCatalogClient(tc.cfg, tc.secrets)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
