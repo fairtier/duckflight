@@ -191,6 +191,19 @@ lock. Secret files left on disk are safe for the same reason
 rejected: a container restart (OOM kill, liveness) re-runs no init container,
 so the secret would be gone.
 
+**No persistent secrets, unrestricted included.** Every instance opens with
+`allow_persistent_secrets=false` (`mainDSN`, `readOnlyDSN`), and `bootPlan`'s
+`once` starts the secret manager (`SELECT count(*) FROM duckdb_secrets()`) before any client
+statement. Both halves matter, measured on DuckDB 2.0.1: the DSN alone is only a
+default, and a client's `SET allow_persistent_secrets = true` before the manager
+first runs is accepted, after which `CREATE PERSISTENT SECRET` writes to
+`~/.duckdb/stored_secrets` and every later start loads it. Once the manager runs,
+DuckDB refuses any change to it ("Changing Secret Manager settings after the
+secret manager is used"), `secret_directory` included, with or without
+`lock_configuration`. The unrestricted instance used to open with no DSN at all.
+`internal/engine/persistent_secrets_test.go` plants a secret file in `$HOME`
+and pins all of it on both modes.
+
 **Read-only sessions are a second DuckDB instance.** A request whose identity
 is read-only (`AUTH_READONLY_TOKENS`, `AUTH_READONLY_USERS`, or the
 `x-duckflight-read-only: true` header, which can only restrict) is routed to a
@@ -600,7 +613,12 @@ All via environment variables. See README.md for the full table. Key ones:
 - `LOG_LEVEL` — slog level (DEBUG, INFO, WARN, ERROR)
 - `UNRESTRICTED_ENGINE`, `ALLOWED_DIRECTORIES`, `LOAD_EXTENSIONS` — the main
   instance's lockdown (README "Security"); every credential setting also
-  takes `<NAME>_FILE`
+  takes `<NAME>_FILE`. An allowlist (`ALLOWED_DIRECTORIES`,
+  `READ_ONLY_ALLOWED_DIRECTORIES`) that is unset is empty: the instance reaches
+  the catalog and nothing else, so the lake's data files are refused, and
+  `logAllowlists` (`cmd/server/allowlist.go`) WARNs at startup. Before 0.6.3
+  unset meant `s3://`, every bucket the key reaches: forgetting the setting
+  must not be the open choice
 - `RECONCILE_SQL_PATH` — operator-managed SQL file (typically a mounted
   Secret), executed instance-wide at startup and re-executed on content
   change (`internal/engine/reconcile.go`). It runs after the lockdown: only
@@ -692,6 +710,15 @@ handle and binds to the session conn when one exists.
   BackendTrafficPolicy
 - **CI**: `.github/workflows/ci.yml` (lint + test), `release.yml` (Docker to
   GHCR), `release-helm.yml`
+- **Releasing**: image tag `v<x.y.z>`, chart tag `helm/v<a.b.c>`, on the same
+  commit. Bump `helm/duckflight/Chart.yaml` first, in the PR: `version` to the
+  chart release, `appVersion` to the image release. Both release workflows
+  check it and publish nothing on a mismatch: `release.yml` that `appVersion`
+  is its tag, `release-helm.yml` that `version` is its tag and that the tag
+  `v<appVersion>` is on the same commit. The chart is published as committed;
+  until 0.0.22 the workflow rewrote both fields from the chart tag, so
+  appVersion said the chart's version, not the image's. Push both tags at once:
+  `git push origin v0.6.3 helm/v0.0.22`
 
 ## Reference implementation:
 

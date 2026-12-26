@@ -9,8 +9,29 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # The chart in the same commit names this image as its appVersion, so the
+  # image and the chart released from one commit agree (release-helm.yml
+  # checks the other half). Nothing is built when they don't.
+  version:
+    name: Chart appVersion matches the tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check helm/duckflight/Chart.yaml appVersion
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          app="$(yq '.appVersion' helm/duckflight/Chart.yaml)"
+          if [ "$app" != "$tag" ]; then
+            echo "::error file=helm/duckflight/Chart.yaml::appVersion is '$app', the tag is '$GITHUB_REF_NAME': set appVersion to \"$tag\" (and bump version) before tagging"
+            exit 1
+          fi
+
   build:
     name: Build ${{ matrix.platform }}
+    needs: version
     # Each platform builds on a native runner. The build is CGO against
     # DuckDB's static libs, and the runtime stage runs apt-get and useradd, so
     # the snapshot-sidecar trick (builder on $BUILDPLATFORM, Go cross-compile)

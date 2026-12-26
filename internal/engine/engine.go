@@ -60,9 +60,13 @@ const (
 // boot, so that everything it needs must be loaded before.
 func (m bootMode) lockedDown() bool { return m != modeUnrestricted }
 
-// mainDSN is applied when the locked-down main instance is opened. Persistent
-// secrets would be read from (and written to) the server user's home
-// directory; the instance gets exactly the secrets boot SQL creates. Community
+// mainDSN is applied when the main instance is opened, locked down or
+// unrestricted. Persistent secrets would be read from (and written to) the
+// server user's home directory: a secret planted there would be loaded at the
+// next start, and on the unrestricted instance a client's CREATE PERSISTENT
+// SECRET would land there. The instance gets exactly the secrets boot SQL
+// creates; bootPlan starts the secret manager so that a client cannot turn
+// persistence back on (TestNoPersistentSecrets). Community
 // extensions stay allowed: an extras image may carry one for LoadExtensions,
 // and once external access is off nothing more can be loaded anyway.
 const mainDSN = "?allow_persistent_secrets=false"
@@ -156,7 +160,7 @@ func newUnrestrictedEngine(cfg *config.Config) (*Engine, error) {
 		booted = true
 		return nil
 	}
-	connector, err := duckdb.NewConnector("", func(execer driver.ExecerContext) error {
+	connector, err := duckdb.NewConnector(mainDSN, func(execer driver.ExecerContext) error {
 		// This runs for every connection ever opened, not only at startup. A
 		// fatal statement that starts failing later does not crash the server;
 		// it stops ended sessions' connections from being replaced. So what
@@ -239,10 +243,19 @@ func bootPlan(cfg *config.Config, mode bootMode) (once, boot, bestEffort []bootS
 		})
 	}
 
+	// Persistent secrets are off on every instance (the DSN), but a setting
+	// is only a default until the secret manager starts: before then a
+	// client's own `SET allow_persistent_secrets = true` (or
+	// `secret_directory`) is accepted, after it DuckDB refuses any change
+	// ("Changing Secret Manager settings after the secret manager is used").
+	// The unrestricted instance has no lock_configuration to refuse it, so
+	// the manager is started here, before any client statement.
+	once = []bootStatement{{"start secret manager", "SELECT count(*) FROM duckdb_secrets()"}}
+
 	if tempDir != "" {
 		// "Cannot switch temporary directory after the current one has been
 		// used", i.e. once any query has spilled.
-		once = []bootStatement{{"set temp_directory", "SET temp_directory = " + quoteLiteral(tempDir)}}
+		once = append(once, bootStatement{"set temp_directory", "SET temp_directory = " + quoteLiteral(tempDir)})
 		if tempMax > 0 {
 			// Repeated to undo a client's own. Not in boot, because DuckDB
 			// refuses it while more than that is in use.

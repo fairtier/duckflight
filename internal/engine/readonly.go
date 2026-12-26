@@ -75,9 +75,12 @@ func readOnlyAllowedDirectories(cfg *config.Config) []string {
 // instances fetch tokens from the same endpoint, each with its own client.
 func readOnlyAllowedPaths(cfg *config.Config) []string { return tokenAllowedPaths(cfg, true) }
 
-// allowedDirectories resolves an instance's configured allowlist, defaulting
-// to every S3 path when an Iceberg catalog is configured: the catalog names
-// the table locations, and they are not known before the first scan.
+// allowedDirectories resolves an instance's configured allowlist. Unset (nil)
+// and empty are the same: nothing but the catalog. Before 0.6.3 unset meant
+// every S3 path when an Iceberg catalog was configured, i.e. every bucket the
+// storage key reaches, which made forgetting the setting the open choice. The
+// warehouse must be named (e.g. "s3://warehouse/"); without it the lake's
+// data files are refused, and the server says so in a WARN at startup.
 //
 // The catalog itself is always added. Since DuckDB 2.0.1 (#28684) the REST
 // catalog's HTTP requests are checked against the allowlist like any file, so
@@ -86,9 +89,6 @@ func readOnlyAllowedPaths(cfg *config.Config) []string { return tokenAllowedPath
 // default token endpoint (<endpoint>/v1/oauth/tokens) lies under it; an explicit
 // one is in tokenAllowedPaths.
 func allowedDirectories(dirs []string, cfg *config.Config) []string {
-	if dirs == nil && cfg.IcebergEndpoint != "" {
-		dirs = []string{"s3://"}
-	}
 	if cfg.IcebergEndpoint == "" {
 		return dirs
 	}

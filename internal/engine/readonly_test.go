@@ -219,7 +219,8 @@ func TestReadOnlyAllowedDirectoriesDefault(t *testing.T) {
 		{config.Config{ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"/data/"}}}, []string{"/data/"}},
 		// The catalog is always reachable: DuckDB 2.0.1 checks its HTTP
 		// requests against the allowlist too.
-		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{}}, []string{"s3://", "http://c/catalog/"}},
+		// Unset is nothing but the catalog, not every bucket (before 0.6.3).
+		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{}}, []string{"http://c/catalog/"}},
 		{config.Config{IcebergEndpoint: "http://c/catalog/", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{}}}, []string{"http://c/catalog/"}},
 		{config.Config{IcebergEndpoint: "http://c/catalog", ReadOnly: &config.ReadOnlyConfig{AllowedDirectories: []string{"s3://wh/"}}}, []string{"s3://wh/", "http://c/catalog/"}},
 		// An explicit token endpoint is an exact path, not a directory.

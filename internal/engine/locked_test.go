@@ -40,32 +40,39 @@ func TestMainEngineLockedDown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Every refusal asserts its own reason, so that a statement refused
+		// for another one (a typo, a missing file) cannot pass for the
+		// lockdown.
+		const fsOff = "file system operations are disabled by configuration"
+		locked := func(option string) string {
+			return `Cannot change configuration option "` + option + `" - the configuration has been locked`
+		}
 		for q, want := range map[string]string{
-			"SELECT * FROM read_text('/proc/self/environ')":            "disabled by configuration",
-			"SELECT * FROM read_blob('/proc/self/cmdline')":            "disabled by configuration",
-			"SELECT * FROM glob('/proc/self/*')":                       "disabled by configuration",
-			"SELECT * FROM read_csv('" + outside + "/f.csv')":          "disabled by configuration",
-			"COPY (SELECT 1) TO '" + outside + "/x.csv'":               "disabled by configuration",
-			"COPY (SELECT 1) TO 's3://any-bucket/x.parquet'":           "disabled by configuration",
-			"SELECT * FROM read_csv('http://127.0.0.1:1/x.csv')":       "disabled by configuration",
-			"ATTACH '" + outside + "/x.duckdb' AS x":                   "disabled by configuration",
-			"INSTALL spatial":                                          "",
-			"LOAD spatial":                                             "disabled through configuration",
-			"SET enable_external_access = true":                        "",
-			"SET allowed_directories = ['/']":                          "",
-			"SET allowed_paths = ['/proc/self/environ']":               "",
-			"SET http_proxy = '127.0.0.1:1'":                           "locked",
-			"SET temp_directory = '/proc/self'":                        "",
-			"SET TimeZone = 'UTC'":                                     "locked",
-			"RESET memory_limit":                                       "locked",
-			"FROM enable_profiling()":                                  "locked",
-			"CALL enable_logging('HTTP')":                              "locked",
-			"SELECT * FROM duckdb_secrets(redact := false)":            "",
-			"CREATE PERSISTENT SECRET p (TYPE http, BEARER_TOKEN 'x')": "",
-			"SET allow_persistent_secrets = true":                      "",
-			"SET allow_unredacted_secrets = true":                      "",
-			"SET allow_community_extensions = true":                    "",
-			"SET lock_configuration = false":                           "locked",
+			"SELECT * FROM read_text('/proc/self/environ')":            `Cannot access file "/proc/self/environ" - ` + fsOff,
+			"SELECT * FROM read_blob('/proc/self/cmdline')":            `Cannot access file "/proc/self/cmdline" - ` + fsOff,
+			"SELECT * FROM glob('/proc/self/*')":                       `Cannot access file "/proc/self/*" - ` + fsOff,
+			"SELECT * FROM read_csv('" + outside + "/f.csv')":          `Cannot access file "` + outside + `/f.csv" - ` + fsOff,
+			"COPY (SELECT 1) TO '" + outside + "/x.csv'":               `Cannot access file "` + outside + `/x.csv" - ` + fsOff,
+			"COPY (SELECT 1) TO 's3://any-bucket/x.parquet'":           `Cannot access file "s3://any-bucket/x.parquet" - ` + fsOff,
+			"SELECT * FROM read_csv('http://127.0.0.1:1/x.csv')":       `Cannot access file "http://127.0.0.1:1/x.csv" - ` + fsOff,
+			"ATTACH '" + outside + "/x.duckdb' AS x":                   `Cannot access file "` + filepath.Join(outside, "x.duckdb") + `" - ` + fsOff,
+			"INSTALL spatial":                                          fsOff, // on the extension directory
+			"LOAD spatial":                                             "Loading external extensions is disabled through configuration",
+			"SET enable_external_access = true":                        locked("enable_external_access"),
+			"SET allowed_directories = ['/']":                          locked("allowed_directories"),
+			"SET allowed_paths = ['/proc/self/environ']":               locked("allowed_paths"),
+			"SET http_proxy = '127.0.0.1:1'":                           locked("http_proxy"),
+			"SET temp_directory = '/proc/self'":                        locked("temp_directory"),
+			"SET TimeZone = 'UTC'":                                     locked("TimeZone"),
+			"RESET memory_limit":                                       locked("memory_limit"),
+			"FROM enable_profiling()":                                  locked("enable_profiling"),
+			"CALL enable_logging('HTTP')":                              locked("enable_logging"),
+			"SELECT * FROM duckdb_secrets(redact := false)":            "Displaying unredacted secrets is disabled",
+			"CREATE PERSISTENT SECRET p (TYPE http, BEARER_TOKEN 'x')": "Persistent secrets are disabled",
+			"SET allow_persistent_secrets = true":                      locked("allow_persistent_secrets"),
+			"SET allow_unredacted_secrets = true":                      locked("allow_unredacted_secrets"),
+			"SET allow_community_extensions = true":                    locked("allow_community_extensions"),
+			"SET lock_configuration = false":                           locked("lock_configuration"),
 		} {
 			if _, err := ac.ExecContext(ctx, q); err == nil {
 				t.Errorf("round %d: %q succeeded", round, q)

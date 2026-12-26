@@ -5,6 +5,9 @@ package duckflight_test
 import (
 	"context"
 	"strings"
+
+	"github.com/fairtier/duckflight/internal/config"
+	"github.com/fairtier/duckflight/internal/engine"
 )
 
 // TestIcebergMain_EscapesClosed is the main, read-write instance against a
@@ -165,4 +168,47 @@ func lockdownRefusal(msg string) bool {
 		}
 	}
 	return false
+}
+
+// TestIcebergMain_NoAllowlistFailsClosed: a main instance whose
+// ALLOWED_DIRECTORIES was never set reaches the catalog and nothing else, so a
+// table's data files are refused, not every bucket the storage key reaches,
+// which was the default before 0.6.3.
+func (s *IcebergSuite) TestIcebergMain_NoAllowlistFailsClosed() {
+	ctx := context.Background()
+	for _, q := range []string{"DROP TABLE IF EXISTS lake.default.closed_t", "CREATE TABLE lake.default.closed_t AS SELECT 1 AS i"} {
+		_, err := s.client.ExecuteUpdate(ctx, q)
+		s.Require().NoError(err, q)
+	}
+
+	eng, err := engine.NewEngine(&config.Config{
+		MemoryLimit: "256MB", MaxThreads: 1, PoolSize: 1,
+		IcebergEndpoint:  s.lake.catalogURL,
+		IcebergWarehouse: warehouseName,
+		S3Endpoint:       s.lake.s3Endpoint,
+		S3DisableSSL:     true,
+		S3AccessKey:      minioUser,
+		S3SecretKey:      minioPassword,
+		S3Region:         "local-01",
+		S3URLStyle:       "path",
+	})
+	s.Require().NoError(err)
+	defer func() { _ = eng.Close() }()
+	ac, err := eng.Pool.Acquire(ctx)
+	s.Require().NoError(err)
+	defer eng.Pool.Discard(ac)
+
+	// The catalog answers: the table is known.
+	_, err = ac.ExecContext(ctx, "DESCRIBE lake.default.closed_t")
+	s.Require().NoError(err)
+	for _, q := range []string{
+		"SELECT * FROM lake.default.closed_t",
+		"INSERT INTO lake.default.closed_t VALUES (2)",
+		"SELECT * FROM glob('s3://" + minioBucket + "/**')",
+		"COPY (SELECT 1 AS x) TO 's3://" + minioBucket + "/closed/x.parquet'",
+	} {
+		_, err := ac.ExecContext(ctx, q)
+		s.Require().Error(err, q)
+		s.Contains(err.Error(), "disabled by configuration", q)
+	}
 }
