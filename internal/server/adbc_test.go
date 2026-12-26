@@ -101,12 +101,20 @@ func (s *ADBCSuite) TearDownTest() {
 	// The ADBC driver may cancel gRPC streams before server-side
 	// goroutines run their deferred cleanup (active query decrement,
 	// pool release). Wait briefly for in-flight operations to drain.
+	//
+	// The allocator drains too: arrow-go's Flight SQL DoGet releases a
+	// record only after its Write returns, and Write returns once gRPC has
+	// queued the message, so the client can read the record, the test can
+	// finish and the pool can be back before that Release runs. A record
+	// still held then is not a leak, and a real leak still fails after the
+	// deadline.
 	pool := s.srv.Engine().Pool
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if s.srv.OpenTransactionCount() == 0 &&
 			s.srv.ActiveQueryCount() == 0 &&
-			pool.Cap() == pool.Len() {
+			pool.Cap() == pool.Len() &&
+			s.mem.CurrentAlloc() == 0 {
 			break
 		}
 		time.Sleep(time.Millisecond)
