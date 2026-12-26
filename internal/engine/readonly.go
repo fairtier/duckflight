@@ -71,9 +71,9 @@ func readOnlyAllowedDirectories(cfg *config.Config) []string {
 	return allowedDirectories(cfg.ReadOnly.AllowedDirectories, cfg)
 }
 
-// readOnlyAllowedPaths is [tokenAllowedPaths]; both instances fetch tokens
-// from the same endpoint.
-func readOnlyAllowedPaths(cfg *config.Config) []string { return tokenAllowedPaths(cfg) }
+// readOnlyAllowedPaths is [tokenAllowedPaths] for the read-only instance; both
+// instances fetch tokens from the same endpoint, each with its own client.
+func readOnlyAllowedPaths(cfg *config.Config) []string { return tokenAllowedPaths(cfg, true) }
 
 // allowedDirectories resolves an instance's configured allowlist, defaulting
 // to every S3 path when an Iceberg catalog is configured: the catalog names
@@ -100,8 +100,8 @@ func allowedDirectories(dirs []string, cfg *config.Config) []string {
 // whenever its token expires. It cannot go in allowed_directories, where DuckDB
 // appends "/" to every entry, so "https://idp/token" would admit only paths
 // below it and refuse the token URL itself. allowed_paths matches exactly.
-func tokenAllowedPaths(cfg *config.Config) []string {
-	if cfg.IcebergEndpoint == "" || cfg.IcebergClientID == "" || cfg.IcebergOAuth2URI == "" {
+func tokenAllowedPaths(cfg *config.Config, readOnly bool) []string {
+	if id, _ := cfg.CatalogClient(readOnly); cfg.IcebergEndpoint == "" || id == "" || cfg.IcebergOAuth2URI == "" {
 		return nil
 	}
 	return []string{cfg.IcebergOAuth2URI}

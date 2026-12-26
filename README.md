@@ -97,7 +97,8 @@ Without Iceberg configuration, the server starts with a plain in-memory DuckDB �
 
 All configuration is via environment variables. Each credential —
 `AUTH_TOKENS`, `AUTH_READONLY_TOKENS`, `AUTH_USERS`, `AUTH_JWT_SECRET`,
-`ICEBERG_CLIENT_ID`, `ICEBERG_CLIENT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` —
+`ICEBERG_CLIENT_ID`, `ICEBERG_CLIENT_SECRET`, `READ_ONLY_ICEBERG_CLIENT_ID`,
+`READ_ONLY_ICEBERG_CLIENT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` —
 can instead be given as `<NAME>_FILE`, the path of a file holding it (a
 mounted Kubernetes or Docker secret; one trailing newline is dropped; a missing
 file reads as unset for the `AUTH_*` settings and refuses startup for the
@@ -153,6 +154,7 @@ passes only files.
 | `AUTH_READONLY_TOKENS`  |                 | Comma-separated bearer tokens whose every request is read-only (see [Read-only sessions](#read-only-sessions)). Setting it turns read-only sessions on. A token in both this and `AUTH_TOKENS` is read-only |
 | `AUTH_READONLY_USERS`   |                 | Comma-separated usernames from `AUTH_USERS` whose handshake-issued tokens are read-only (decided per request, so it also applies to tokens already issued). An unknown name refuses startup. Setting it turns read-only sessions on |
 | `READ_ONLY_SESSIONS`    | `false`         | `true`/`1` to start the read-only instance without any read-only credential, for callers that only self-restrict with the `x-duckflight-read-only` header |
+| `READ_ONLY_ICEBERG_CLIENT_ID`, `READ_ONLY_ICEBERG_CLIENT_SECRET` | the main client | The read-only instance's own OAuth2 client for the catalog, with the same token endpoint (`ICEBERG_OAUTH2_URI`). Give it a principal the catalog lets read and nothing else, so that the catalog refuses the read-only instance's writes too, not only DuckDB. Both or neither, and not without `ICEBERG_ENDPOINT` (either refuses startup); ignored with a warning while read-only sessions are off. It limits the catalog only: with `S3_ENDPOINT` set the instance still reads storage with the main S3 key. Rotating it needs a restart |
 | `READ_ONLY_POOL_SIZE`   | `POOL_SIZE`     | Connection pool of the read-only instance                                                                              |
 | `READ_ONLY_MEMORY_LIMIT`| `MEMORY_LIMIT`  | Buffer pool of the read-only instance. With sizes, it is separate from the main one: the process can use up to the sum of both. When `MEMORY_LIMIT` is a percentage, this is one too and is taken out of it (default: a quarter of it) |
 | `READ_ONLY_ALLOWED_DIRECTORIES` | `s3://` with Iceberg, else none | Comma-separated path/URL prefixes the read-only instance may open (DuckDB `allowed_directories`). Must cover the warehouse location; narrow it to the bucket, e.g. `s3://warehouse/`. Set but empty = nothing at all. The Iceberg catalog endpoint is always added, and `ICEBERG_OAUTH2_URI` (if set) as an exact URL in `allowed_paths` |
@@ -605,7 +607,8 @@ A read-only request:
 
 1. is served by a **second DuckDB instance** with its own pool, sessions and
    memory limit. It boots like the main one (extensions, secrets, the Iceberg
-   catalog — attached `READ_ONLY`) and then, before serving anything, sets
+   catalog — attached `READ_ONLY`, signed in with `READ_ONLY_ICEBERG_CLIENT_ID`
+   if set, else the main client) and then, before serving anything, sets
    `allowed_directories` (`READ_ONLY_ALLOWED_DIRECTORIES`), `allowed_paths`
    (the OAuth2 token URL, if set), `enable_external_access = false` and `lock_configuration = true`. These
    settings are instance-wide and one-way in DuckDB, which is why it is a
@@ -719,7 +722,11 @@ files and `http(s)://` URLs; any S3 path outside `allowed_directories`;
 **What a read-only caller can still do:**
 
 - Read every table in the attached lake, and the catalog metadata. There is no
-  per-table authorization.
+  per-table authorization. Without `READ_ONLY_ICEBERG_CLIENT_ID` the instance
+  signs in to the catalog as the main instance does, so the catalog lets it
+  write wherever the main one may: then only the `READ_ONLY` attach and the
+  parser check keep it from writing. With its own reader client, the catalog
+  refuses its writes as well.
 - Consume resources: queries are bounded by `QUERY_TIMEOUT`,
   `READ_ONLY_MEMORY_LIMIT`, `MAX_RESULT_BYTES` and the rate limiter, not by
   anything read-only specific.
@@ -795,6 +802,7 @@ The chart includes: Deployment, Service, HPA, Gateway API GRPCRoute, and Envoy G
 For [read-only sessions](#read-only-sessions) the chart can take two values from Secrets that exist only in the cluster:
 
 - `auth.readOnlyTokensSecret` (`name`, `key`): the read-only tokens, when they live apart from `auth.existingSecret`. Without the Secret the server starts with read-only sessions off.
+- `readOnly.icebergSecret`: a Secret with `client-id` and `client-secret`, the read-only instance's own catalog client (`READ_ONLY_ICEBERG_CLIENT_ID`/`_SECRET`, as files). The pod waits for it.
 - `readOnly.warehouseBucketSecret` (`name`, `key`): the name of the warehouse bucket. The chart adds `s3://<bucket>/` to `READ_ONLY_ALLOWED_DIRECTORIES`. Without the Secret, read-only queries on the lake are refused; read-write callers are not affected.
 
 `engine.warehouseBucketSecret` does the same for the main instance's `ALLOWED_DIRECTORIES`; there the pod waits for the Secret, since the main instance would serve nothing without it. `engine.allowedDirectories`, `engine.loadExtensions` and `engine.unrestricted` set the other [lockdown](#security) values.

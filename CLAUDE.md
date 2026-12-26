@@ -614,7 +614,8 @@ All via environment variables. See README.md for the full table. Key ones:
   `<TEMP_DIRECTORY>/read-only`)
 - `AUTH_READONLY_TOKENS`, `AUTH_READONLY_USERS`, `READ_ONLY_SESSIONS`,
   `READ_ONLY_POOL_SIZE`, `READ_ONLY_MEMORY_LIMIT`,
-  `READ_ONLY_ALLOWED_DIRECTORIES` — read-only sessions (README "Read-only
+  `READ_ONLY_ALLOWED_DIRECTORIES`, `READ_ONLY_ICEBERG_CLIENT_ID`/`_SECRET`
+  (the read-only instance's own catalog client) — read-only sessions (README "Read-only
   sessions" and "Security")
 
 ## Testing Patterns

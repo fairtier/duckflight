@@ -194,6 +194,10 @@ func run() error {
 		}
 		cfg.ReadOnly = ro
 	}
+	if err := setReadOnlyCatalogClient(cfg, secrets); err != nil {
+		slog.Error("invalid configuration", slog.String("error", err.Error()))
+		return err
+	}
 
 	// After the read-only settings: a percentage is shared between the two.
 	mainLimit, roLimit, err := config.ResolveMemoryLimits(envOr("MEMORY_LIMIT", "1GB"),
