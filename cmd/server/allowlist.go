@@ -12,7 +12,11 @@ import (
 // $(NAME), that was left as it is. Kubernetes does that when NAME is not
 // defined, as when the chart's optional warehouse-bucket Secret is missing:
 // the entry then reads "s3://$(READ_ONLY_WAREHOUSE_BUCKET)/".
-var unexpandedVar = regexp.MustCompile(`\$\([A-Za-z_][A-Za-z0-9_]*\)`)
+//
+// Any name: Kubernetes accepts env names with "-" and "." (and, relaxed,
+// nearly any printable character) and leaves every undefined one so. A literal
+// "$(" written as the "$$(" escape is dropped too, which fails closed.
+var unexpandedVar = regexp.MustCompile(`\$\([^)]+\)`)
 
 // allowlistFromEnv reads a comma-separated allowlist from env and drops every
 // entry that still holds an unexpanded $(NAME). Such an entry admits only a

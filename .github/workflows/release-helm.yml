@@ -67,7 +67,14 @@ jobs:
           app="$(yq '.appVersion' helm/duckflight/Chart.yaml)"
           image="${{ env.REGISTRY }}/${{ github.repository }}:$app"
           deadline=$(( $(date +%s) + 3600 ))
-          until docker buildx imagetools inspect "$image" >/dev/null 2>&1; do
+          # Only "not found" means not built yet. Any other failure (auth, a
+          # registry error) is shown and ends the job at once instead of
+          # passing for an hour of waiting.
+          until out="$(docker buildx imagetools inspect "$image" 2>&1)"; do
+            case "$out" in
+              *"not found"*|*MANIFEST_UNKNOWN*) ;;
+              *) echo "::error::cannot inspect $image: $out"; exit 1 ;;
+            esac
             if [ "$(date +%s)" -ge "$deadline" ]; then
               echo "::error::$image did not appear within an hour: check the Release run for v$app, then re-run this job"
               exit 1

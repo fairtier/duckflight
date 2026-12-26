@@ -71,7 +71,8 @@ func TestAllowlistFromEnvDropsUnexpanded(t *testing.T) {
 		{"s3://$(READ_ONLY_WAREHOUSE_BUCKET)/", nil, 1},
 		{"s3://wh/,s3://$(WAREHOUSE_BUCKET)/", []string{"s3://wh/"}, 1},
 		{"s3://wh/, /data/", []string{"s3://wh/", "/data/"}, 0},
-		{"s3://a$b/,s3://$(/", []string{"s3://a$b/", "s3://$(/"}, 0}, // no variable reference
+		{"s3://$(my-bucket.name)/", nil, 1},
+		{"s3://a$b/,s3://$(/,s3://$()/", []string{"s3://a$b/", "s3://$(/", "s3://$()/"}, 0}, // no variable reference
 		{"", nil, 0},
 	}
 	for _, tc := range cases {

@@ -167,7 +167,9 @@ func run() error {
 	}
 	// Unset and empty are the same: the instance can open no file or URL but
 	// the catalog (logAllowlists warns at startup).
-	cfg.AllowedDirectories = allowlistFromEnv(slog.Default(), "ALLOWED_DIRECTORIES")
+	if !cfg.Unrestricted { // ignored there, so not warned about either
+		cfg.AllowedDirectories = allowlistFromEnv(slog.Default(), "ALLOWED_DIRECTORIES")
+	}
 
 	// Read-only sessions: on when a read-only credential is configured, or
 	// explicitly (for callers that only self-restrict with the header).
