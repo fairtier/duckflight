@@ -669,7 +669,9 @@ Lakekeeper + S3 in `test/iceberg_locked_test.go` and on a bare instance in
   `DETACH lake` and a new `ATTACH … AS lake` would change the lake for every
   client. The server therefore refuses any statement other than
   `SELECT`/`INSERT`/`UPDATE`/`DELETE`/transaction control that contains the
-  word `ATTACH` or `DETACH`, like the secret statements below;
+  word `ATTACH` or `DETACH`, like the secret statements below (so
+  `CREATE TABLE t AS SELECT 'attach' AS x` is refused too; `INSERT` and
+  `SELECT` that contain the word are not);
 - change any setting: `SET`/`RESET`/`PRAGMA` and the table functions that set
   things (`enable_profiling()`, `enable_logging()`), so neither
   `allowed_directories`, nor `temp_directory`, nor `http_proxy` (which would send

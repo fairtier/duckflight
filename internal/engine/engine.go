@@ -81,8 +81,9 @@ func NewEngine(cfg *config.Config) (*Engine, error) {
 		return newUnrestrictedEngine(cfg)
 	}
 	once, boot, bestEffort := bootPlan(cfg, modeLocked)
-	// Every connection after the first re-attaches the lake if a client
-	// DETACHed it (a no-op otherwise), then makes sure of the default
+	// Every connection after the first re-attaches the lake if it is gone (a
+	// no-op otherwise: clients may not DETACH, so only something else could
+	// have detached it), then makes sure of the default
 	// namespace and USEs it. Nothing else can run again after the lockdown:
 	// SETs are locked and INSTALL/LOAD need external access.
 	var perConn []bootStatement
