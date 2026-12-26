@@ -2,9 +2,40 @@ package main
 
 import (
 	"log/slog"
+	"os"
+	"regexp"
 
 	"github.com/fairtier/duckflight/internal/config"
 )
+
+// unexpandedVar is a Kubernetes dependent environment variable reference,
+// $(NAME), that was left as it is. Kubernetes does that when NAME is not
+// defined, as when the chart's optional warehouse-bucket Secret is missing:
+// the entry then reads "s3://$(READ_ONLY_WAREHOUSE_BUCKET)/".
+//
+// Any name: Kubernetes accepts env names with "-" and "." (and, relaxed,
+// nearly any printable character) and leaves every undefined one so. A literal
+// "$(" written as the "$$(" escape is dropped too, which fails closed.
+var unexpandedVar = regexp.MustCompile(`\$\([^)]+\)`)
+
+// allowlistFromEnv reads a comma-separated allowlist from env and drops every
+// entry that still holds an unexpanded $(NAME). Such an entry admits only a
+// bucket of that literal name, so it allows nothing that exists, but kept in
+// the list it made the startup line an INFO with an allowlist in it where the
+// instance in fact reaches no data at all. Dropped, the list is what the
+// instance can really open, and an empty one gets the WARN.
+func allowlistFromEnv(log *slog.Logger, env string) []string {
+	var out []string
+	for _, dir := range parseCSV(os.Getenv(env)) {
+		if v := unexpandedVar.FindString(dir); v != "" {
+			log.Warn(env+" entry names an undefined variable and is dropped (a missing optional Secret?)",
+				slog.String("entry", dir), slog.String("variable", v))
+			continue
+		}
+		out = append(out, dir)
+	}
+	return out
+}
 
 // logAllowlists states what each locked-down instance may open, once at
 // startup. An allowlist that is unset is empty: the instance opens no file or

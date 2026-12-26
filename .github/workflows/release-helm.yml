@@ -11,6 +11,8 @@ jobs:
   helm:
     name: Helm
     runs-on: ubuntu-latest
+    # Up to an hour waiting for the image (below), plus the rest.
+    timeout-minutes: 75
     permissions:
       contents: read
       packages: write
@@ -49,6 +51,38 @@ jobs:
             echo "::error file=helm/duckflight/Chart.yaml::tag v$app is on $image_commit, this chart is $GITHUB_SHA: the chart's appVersion must be the image released from the same commit"
             exit 1
           fi
+
+      # The chart's default image tag is its appVersion, so a chart published
+      # before that image exists would install an image that isn't there, and
+      # one whose image build failed would stay that way. release.yml builds
+      # the image from the tag v<appVersion>, checked above to be this commit;
+      # wait for its multi-platform manifest (pushed only once every platform
+      # is built). An hour is several times a normal build; past it, nothing
+      # is published and this job is re-run once the image is there.
+      - name: Log in to GHCR (image)
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+      - name: Wait for the image ${{ github.repository }}:<appVersion>
+        run: |
+          app="$(yq '.appVersion' helm/duckflight/Chart.yaml)"
+          image="${{ env.REGISTRY }}/${{ github.repository }}:$app"
+          deadline=$(( $(date +%s) + 3600 ))
+          # Only "not found" means not built yet. Any other failure (auth, a
+          # registry error) is shown and ends the job at once instead of
+          # passing for an hour of waiting.
+          until out="$(docker buildx imagetools inspect "$image" 2>&1)"; do
+            case "$out" in
+              *"not found"*|*MANIFEST_UNKNOWN*) ;;
+              *) echo "::error::cannot inspect $image: $out"; exit 1 ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::$image did not appear within an hour: check the Release run for v$app, then re-run this job"
+              exit 1
+            fi
+            echo "waiting for $image"
+            sleep 30
+          done
+          docker buildx imagetools inspect "$image"
 
       - name: Helm package
         run: helm package helm/duckflight/

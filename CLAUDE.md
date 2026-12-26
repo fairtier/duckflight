@@ -618,7 +618,11 @@ All via environment variables. See README.md for the full table. Key ones:
   takes `<NAME>_FILE`. An allowlist (`ALLOWED_DIRECTORIES`,
   `READ_ONLY_ALLOWED_DIRECTORIES`) that is unset is empty: the instance reaches
   the catalog and nothing else, so the lake's data files are refused, and
-  `logAllowlists` (`cmd/server/allowlist.go`) WARNs at startup. Before 0.6.3
+  `logAllowlists` (`cmd/server/allowlist.go`) WARNs at startup. An entry
+  that still holds `$(NAME)` is dropped with its own WARN (`allowlistFromEnv`):
+  Kubernetes leaves the reference as it is when the variable is undefined, as
+  with the chart's optional read-only bucket Secret missing, and the entry then
+  allows no real bucket. Before 0.6.3
   unset meant `s3://`, every bucket the key reaches: forgetting the setting
   must not be the open choice
 - `RECONCILE_SQL_PATH` — operator-managed SQL file (typically a mounted
@@ -720,7 +724,10 @@ handle and binds to the session conn when one exists.
   `v<appVersion>` is on the same commit. The chart is published as committed;
   until 0.0.22 the workflow rewrote both fields from the chart tag, so
   appVersion said the chart's version, not the image's. Push both tags at once:
-  `git push origin v0.6.3 helm/v0.0.22`
+  `git push origin v0.6.4 helm/v0.0.23`. From 0.0.23 the chart's default
+  `image.tag` is its `appVersion` (values `image.tag: ""`), so `release-helm.yml`
+  also waits, up to an hour, for `ghcr.io/fairtier/duckflight:<appVersion>` to
+  exist and publishes nothing otherwise; re-run it once the image is there
 
 ## Reference implementation:
 

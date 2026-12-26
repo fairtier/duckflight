@@ -28,7 +28,7 @@ spec:
         # comes from the server image itself and can never be dropped by a
         # thin or stale extras image.
         - name: extensions-baked
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["cp", "-a", "/extensions/.", "/target/"]
           {{- with .Values.securityContext }}
@@ -52,7 +52,7 @@ spec:
       {{- end }}
       containers:
         - name: duckflight
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- with .Values.securityContext }}
           securityContext:
