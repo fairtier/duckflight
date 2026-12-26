@@ -25,7 +25,7 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           app="$(yq '.appVersion' helm/duckflight/Chart.yaml)"
           if [ "$app" != "$tag" ]; then
-            echo "::error file=helm/duckflight/Chart.yaml::appVersion is '$app', the tag is '$GITHUB_REF_NAME': set appVersion to \"$tag\" (and bump version) before tagging"
+            echo "::error file=helm/duckflight/Chart.yaml::appVersion is '$app', the tag is '$GITHUB_REF_NAME': set appVersion to \"$tag\" before tagging"
             exit 1
           fi
 

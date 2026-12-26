@@ -824,8 +824,14 @@ A Helm chart is included at `helm/duckflight/`:
 ```bash
 helm install my-tenant helm/duckflight/ \
   --set iceberg.endpoint=https://catalog.example.com/v1 \
-  --set iceberg.warehouse=my_warehouse
+  --set iceberg.warehouse=my_warehouse \
+  --set 'engine.allowedDirectories={s3://my-bucket/}' \
+  --set 'readOnly.allowedDirectories={s3://my-bucket/}'
 ```
+
+The allowlists are required for the lake: without `engine.allowedDirectories`
+(or `engine.warehouseBucketSecret`) the server reaches the catalog but refuses
+every table's data files, and says so in a WARN at startup.
 
 The chart includes: Deployment, Service, HPA, Gateway API GRPCRoute, and Envoy Gateway BackendTrafficPolicy for consistent-hash routing on the `authorization` header.
 

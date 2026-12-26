@@ -48,11 +48,11 @@ func TestNoPersistentSecrets(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := queryStrings(t, ac, "SELECT name FROM duckdb_secrets()"); len(got) != 0 {
-					t.Errorf("round %d: secrets loaded at start: %q", round, got)
-				}
 				const changing = "Changing Secret Manager settings after the secret manager is used is not allowed"
 				const disabled = "Persistent secrets are disabled"
+				// A client's very first statement on a fresh instance must
+				// already be refused: before the secret manager has run,
+				// DuckDB accepts SET allow_persistent_secrets.
 				for _, step := range []struct{ q, want string }{
 					{"SET allow_persistent_secrets = true", changing},
 					{"SET GLOBAL allow_persistent_secrets = true", changing},
@@ -72,8 +72,10 @@ func TestNoPersistentSecrets(t *testing.T) {
 						t.Errorf("round %d: %q: %v, want %q", round, step.q, err, want)
 					}
 				}
-				if got := queryStrings(t, ac, "SELECT name FROM duckdb_secrets() WHERE persistent"); len(got) != 0 {
-					t.Errorf("round %d: persistent secrets: %q", round, got)
+				// Only now: duckdb_secrets() starts the secret manager itself,
+				// so querying it first would hide a boot that does not.
+				if got := queryStrings(t, ac, "SELECT name FROM duckdb_secrets()"); len(got) != 0 {
+					t.Errorf("round %d: secrets: %q", round, got)
 				}
 				eng.Pool.Discard(ac)
 			}

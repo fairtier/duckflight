@@ -197,7 +197,9 @@ so the secret would be gone.
 statement. Both halves matter, measured on DuckDB 2.0.1: the DSN alone is only a
 default, and a client's `SET allow_persistent_secrets = true` before the manager
 first runs is accepted, after which `CREATE PERSISTENT SECRET` writes to
-`~/.duckdb/stored_secrets` and every later start loads it. Once the manager runs,
+`~/.duckdb/stored_secrets` and the secret stays for the life of the process
+(the next start, with the DSN, does not load it; before 0.6.3 the unrestricted
+instance had no DSN and did). Once the manager runs,
 DuckDB refuses any change to it ("Changing Secret Manager settings after the
 secret manager is used"), `secret_directory` included, with or without
 `lock_configuration`. The unrestricted instance used to open with no DSN at all.
