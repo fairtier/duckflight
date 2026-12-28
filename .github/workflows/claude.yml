@@ -1,12 +1,12 @@
 name: Claude Code
 
-# Thin caller. The job lives in fairtier/.github/.github/workflows/claude.yml,
-# which is private and shared with this repo through the organization access
-# setting on that repo.
+# Thin caller. The job lives in fairtier/.github/.github/workflows/claude.yml.
+# That repo is public, which is what lets the public fairtier repos call it;
+# read its header before changing its visibility.
 #
 # `@master` is deliberate rather than a SHA pin: a fix to the shared job should
-# reach all ten repos without ten pull requests. The trade is that this repo
-# does not control when that job changes.
+# reach every caller without a pull request in each repo. The trade is that
+# this repo does not control when that job changes.
 #
 # Triggers and permissions stay here, not in the shared workflow, so the blast
 # radius of a @claude mention is readable in the repo it applies to.
