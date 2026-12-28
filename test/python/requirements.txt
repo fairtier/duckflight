@@ -1,5 +1,5 @@
 adbc-driver-flightsql==1.10.*
-adbc-driver-manager==1.10.*
+adbc-driver-manager==1.13.*
 pyarrow==18.*
 sqlalchemy==2.0.*
 pytest==8.*
