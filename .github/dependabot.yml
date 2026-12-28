@@ -60,3 +60,39 @@ updates:
       docker-minor-patch:
         applies-to: version-updates
         update-types: [minor, patch]
+
+  # The SQLAlchemy + ADBC job's Python packages (test/python/requirements.txt,
+  # installed inside the python container that job starts). The container
+  # image itself is pinned in test/images_test.go, which Dependabot cannot see.
+  - package-ecosystem: pip
+    directory: "/test/python"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      pip-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  # The local demo stack. Lakekeeper is left to move by hand: it runs the
+  # version workspace-gitops deploys, the same one test/images_test.go pins,
+  # and the three move together.
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    # This ecosystem takes only default-days, no per-semver cooldown.
+    cooldown:
+      default-days: 7
+    ignore:
+      # Matched with a leading wildcard, as the name may or may not carry the
+      # registry host.
+      - dependency-name: "*lakekeeper/catalog"
+    groups:
+      compose-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]

@@ -676,7 +676,9 @@ All via environment variables. See README.md for the full table. Key ones:
   pinned by digest with the tag kept for readers. Dependabot does not see
   them; move a pin by hand by resolving the new tag with
   `docker buildx imagetools inspect`. `docker-compose.yml` runs the same
-  Lakekeeper version.
+  Lakekeeper version; Dependabot bumps the compose file's other images (by
+  tag) but is told to leave its Lakekeeper alone, so that one moves by hand
+  with this file.
 
 - **lake_stack_test.go** — `startLakeStack`: Lakekeeper + PostgreSQL + Silo
   (MinIO) in containers, shared by the Iceberg suite and the SQLAlchemy suite.
