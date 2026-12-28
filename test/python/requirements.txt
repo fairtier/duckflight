@@ -1,4 +1,4 @@
-adbc-driver-flightsql==1.10.*
+adbc-driver-flightsql==1.13.*
 adbc-driver-manager==1.10.*
 pyarrow==18.*
 sqlalchemy==2.0.*
