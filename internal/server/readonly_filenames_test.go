@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,4 +85,34 @@ func TestReadOnlyFileNamedTables(t *testing.T) {
 		requireCode(t, codes.PermissionDenied, err, q)
 		require.ErrorContains(t, err, "names no table", q)
 	}
+
+	// Prepared statements: the schema probe is checked before it holds a
+	// connection, so as many concurrent prepares as the pool has
+	// connections (2) each get their schema at once. Resolving while
+	// holding one starved the pool for the lookup's whole timeout.
+	start := time.Now()
+	var wg sync.WaitGroup
+	schemas := make([]bool, 2)
+	errs := make([]error, 2)
+	for i := range schemas {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ps, err := ro.Prepare(ctx, "SELECT v FROM ns.json")
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			schemas[i] = ps.DatasetSchema() != nil
+			_ = ps.Close(ctx)
+		}()
+	}
+	wg.Wait()
+	for i := range schemas {
+		require.NoError(t, errs[i])
+		require.True(t, schemas[i], "prepare %d returned no schema", i)
+	}
+	require.Less(t, time.Since(start), 5*time.Second)
+	_, err := ro.Prepare(ctx, "SELECT * FROM data.csv")
+	requireCode(t, codes.PermissionDenied, err)
 }

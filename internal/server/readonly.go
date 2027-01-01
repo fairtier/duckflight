@@ -68,7 +68,18 @@ func (s *DuckFlightSQLServer) checkReadOnlySQL(ctx context.Context, query string
 	// the SQL. The reason names the construct, never the statement text.
 	var v *sqlguard.Violation
 	var pe *sqlguard.ParseError
+	var re *sqlguard.ResolveError
 	switch {
+	case errors.As(err, &re):
+		// Not a refusal: the statement might be fine. The caller's own
+		// deadline or cancel, or the pool's exhaustion, keep their codes.
+		if st, ok := status.FromError(re.Err); ok && st.Code() != codes.Unknown {
+			return st.Err()
+		}
+		if ctxErr := status.FromContextError(re.Err); ctxErr.Code() != codes.Unknown {
+			return ctxErr.Err()
+		}
+		return status.Error(codes.Unavailable, re.Error())
 	case errors.As(err, &v):
 		trace.SpanFromContext(ctx).AddEvent("read_only.refused",
 			trace.WithAttributes(attribute.String("reason", v.Reason)))

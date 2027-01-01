@@ -628,8 +628,12 @@ A read-only request:
    (`SELECT 1 FROM "data"."csv" LIMIT 0` on a connection of its own, the same
    catalogs and `USE` as the statement's) and allowed when it names a table or
    view, so a lake table `raw.json` reads as a table; one that names nothing is
-   refused. The list of types is in `internal/sqlguard/readonly.go`; only such
-   names cost the lookup.
+   refused. The lookup sees the catalog as it is now, not a read-only
+   transaction's snapshot (a table created since still resolves; one dropped
+   since falls through to the engine's file refusal). A lookup that fails or
+   times out answers `UNAVAILABLE` (or the caller's own deadline), not a
+   refusal. The list of types is in `internal/sqlguard/readonly.go`; only such
+   names cost the lookup, once per distinct name.
    A refusal is `PermissionDenied` with a reason naming the construct; a syntax
    error is `InvalidArgument`;
 3. cannot ingest (`DoPut` bulk ingestion is refused), cannot use a transaction a

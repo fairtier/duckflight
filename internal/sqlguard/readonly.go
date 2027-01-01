@@ -72,16 +72,20 @@ func (g *Guard) CheckReadOnlyResolving(ctx context.Context, query string, resolv
 	if err != nil {
 		return err
 	}
+	seen := make(map[string]bool, len(fileNames))
 	for _, parts := range fileNames {
+		key := strings.ToLower(quoteParts(parts)) // DuckDB binds names case-insensitively
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		// No table has more than catalog, schema and name.
 		if resolve == nil || len(parts) > 3 {
 			return fileNameViolation(parts)
 		}
 		ok, err := resolve(ctx, parts)
 		if err != nil {
-			return &Violation{Reason: fmt.Sprintf(
-				"could not check %s against the catalog, so it is refused: a qualified name ending in a file type is read as a file when no table binds (%s)",
-				quoteParts(parts), err)}
+			return &ResolveError{Name: quoteParts(parts), Err: err}
 		}
 		if !ok {
 			return fileNameViolation(parts)
@@ -89,6 +93,21 @@ func (g *Guard) CheckReadOnlyResolving(ctx context.Context, query string, resolv
 	}
 	return nil
 }
+
+// ResolveError is a name the resolver could not look up: the statement is
+// not run, but it is not a policy refusal either (the catalog was slow or
+// down, the caller's deadline passed). Err is the resolver's error, so a
+// context error or a gRPC status survives for the caller to map.
+type ResolveError struct {
+	Name string
+	Err  error
+}
+
+func (e *ResolveError) Error() string {
+	return fmt.Sprintf("could not check %s against the catalog: %v", e.Name, e.Err)
+}
+
+func (e *ResolveError) Unwrap() error { return e.Err }
 
 func fileNameViolation(parts []string) *Violation {
 	return &Violation{Reason: fmt.Sprintf(
