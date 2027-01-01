@@ -58,7 +58,7 @@ func (ac *ArrowConn) BindsTable(ctx context.Context, parts []string) (bool, erro
 		return false, ctx.Err()
 	case lerr != nil:
 		// The catalog cannot say whether it is a view: the caller cannot
-		// tell, and refuses. The probe's error is the likelier cause.
+		// tell, and refuses. Both errors are kept.
 		return false, errors.Join(err, lerr)
 	case view:
 		return true, nil
@@ -81,7 +81,10 @@ func (ac *ArrowConn) BindsTable(ctx context.Context, parts []string) (bool, erro
 // to a replacement scan, which the locked-down instance refuses on the file
 // system. Only views are looked up: a table has no body that could fail to
 // bind, and duckdb_tables() loads every table of an Iceberg catalog to count
-// its columns, where duckdb_views() lists names.
+// its columns, where duckdb_views() lists names. It still lists every view of
+// every attached catalog (a table function takes no filter): on a REST
+// catalog a request per namespace, on every failed probe. A catalog that
+// cannot list its views makes every miss answer "cannot tell".
 func namesView(ctx context.Context, queryer driver.QueryerContext, parts []string) (bool, error) {
 	q := `SELECT 1 FROM duckdb_views() WHERE lower(view_name) = lower($1)` +
 		` AND (lower(schema_name) = lower($2) OR lower(database_name) = lower($2)) LIMIT 1`
@@ -114,7 +117,10 @@ func namesView(ctx context.Context, queryer driver.QueryerContext, parts []strin
 // system access is disabled) or an Autoload or Missing Extension one (the
 // reader for the file type is not loaded and cannot be). Anything else, an
 // IO or HTTP error from the catalog or a table's storage above all, is not
-// an answer. One table does fail with one of these: a lake table whose
+// an answer. That includes a replacement scan's "No files found" (an IO
+// error), which only a working directory inside the allowed directories
+// reaches: it is told from a lake outage by nothing but its text. One table
+// does fail with one of these: a lake table whose
 // metadata lies outside the allowed directories is refused with Permission,
 // and reported as naming nothing; this instance cannot read it either way.
 func bindsNothing(err error) bool {
