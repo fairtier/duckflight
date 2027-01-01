@@ -628,7 +628,13 @@ A read-only request:
    (`SELECT 1 FROM "data"."csv" LIMIT 0` on a connection of its own, the same
    catalogs and `USE` as the statement's) and allowed when it names a table or
    view, so a lake table `raw.json` reads as a table; one that names nothing is
-   refused. The lookup sees the catalog as it is now, not a read-only
+   refused. When that lookup fails, the name is looked for among the catalog's
+   views (`duckdb_views()`, which does not bind them) before the failure is
+   taken as a miss, and a miss is told by DuckDB's error type (Catalog,
+   Permission, extension autoload), not its text: a view whose body no longer
+   binds (it reads a table dropped since) fails with the same `does not
+   exist` a missing name does, and its caller gets that bind error, not a
+   refusal. The lookup sees the catalog as it is now, not a read-only
    transaction's snapshot (a table created since still resolves; one dropped
    since falls through to the engine's file refusal). A lookup that fails or
    times out answers `UNAVAILABLE` (or the caller's own deadline), not a

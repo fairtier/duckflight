@@ -45,6 +45,11 @@ func TestReadOnlyFileNamedTables(t *testing.T) {
 			"CREATE TABLE ns.json AS SELECT 7 AS v",
 			"CREATE TABLE ns.db AS SELECT 8 AS v",
 			"CREATE VIEW ns.csv AS SELECT 9 AS v",
+			// A view over a table dropped since: it names a view, whose
+			// body no longer binds.
+			"CREATE TABLE ns.gone AS SELECT 1 AS v",
+			"CREATE VIEW ns.tsv AS SELECT v FROM ns.gone",
+			"DROP TABLE ns.gone",
 		} {
 			if _, err := ac.ExecContext(context.Background(), q); err != nil {
 				return nil, err
@@ -66,7 +71,7 @@ func TestReadOnlyFileNamedTables(t *testing.T) {
 		"FROM ns.db SELECT v":                             "8",
 		"SELECT v FROM ns.csv":                            "9",
 		"SELECT count(*) FROM ns.json JOIN ns.db ON true": "1",
-		"SELECT count(*) FROM information_schema.tables":  "3",
+		"SELECT count(*) FROM information_schema.tables":  "4",
 		"SELECT v FROM (SELECT v FROM ns.json) AS csv":    "7",
 	} {
 		got, err := queryString(ctx, ro, q)
@@ -84,6 +89,16 @@ func TestReadOnlyFileNamedTables(t *testing.T) {
 		_, err := queryString(ctx, ro, q)
 		requireCode(t, codes.PermissionDenied, err, q)
 		require.ErrorContains(t, err, "names no table", q)
+	}
+
+	// The broken view is not refused as naming nothing: DuckDB fails its
+	// body with the Catalog error a missing name gets, and that is the
+	// error the caller sees, as for any view.
+	for _, q := range []string{"SELECT v FROM ns.tsv", "SELECT v FROM memory.ns.tsv"} {
+		_, err := queryString(ctx, ro, q)
+		requireCode(t, codes.NotFound, err, q)
+		require.ErrorContains(t, err, "Table with name gone does not exist", q)
+		require.NotContains(t, err.Error(), "names no table", q)
 	}
 
 	// Prepared statements: the schema probe is checked before it holds a

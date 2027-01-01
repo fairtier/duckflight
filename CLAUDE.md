@@ -224,7 +224,12 @@ joins into a file name and that names no table (`FROM data.csv` is schema
 upgrade like the function allowlist). Such a name is resolved on the plane's
 own instance (`DuckFlightSQLServer.tableResolver` → `ArrowConn.BindsTable`),
 so a real lake table `raw.json` stays readable: never refuse a correct query
-for its name. `EXPLAIN` is the one place the guard
+for its name. A failed probe is a miss only if the name is no view
+(`duckdb_views()` lists views without binding them) and DuckDB's error *type*
+says so (`bindsNothing`): a view over a dropped table fails with the same
+Catalog error "Table with name t does not exist!" a missing name gets, so
+neither the message nor the type alone tells them apart, and such a view must
+surface its own bind error. `EXPLAIN` is the one place the guard
 lexes by hand, and it lexes nothing but ASCII whitespace and the keyword: a
 comment lexer there once ended `--` at `\n` only while DuckDB also ends it at
 `\r`, and checked a different statement than the engine ran.

@@ -328,6 +328,12 @@ func (s *IcebergSuite) TestIcebergReadOnly_FileNamedTables() {
 		"DROP TABLE IF EXISTS lake.raw.db",
 		"CREATE TABLE lake.raw.json AS SELECT 1 AS id",
 		"CREATE TABLE lake.raw.db AS SELECT 2 AS id",
+		// An Iceberg view over a table dropped since.
+		"DROP VIEW IF EXISTS lake.raw.csv",
+		"DROP TABLE IF EXISTS lake.raw.gone",
+		"CREATE TABLE lake.raw.gone AS SELECT 3 AS id",
+		"CREATE VIEW lake.raw.csv AS SELECT id FROM lake.raw.gone",
+		"DROP TABLE lake.raw.gone",
 	} {
 		_, err := s.client.ExecuteUpdate(ctx, q)
 		s.Require().NoError(err, q)
@@ -342,7 +348,18 @@ func (s *IcebergSuite) TestIcebergReadOnly_FileNamedTables() {
 		s.Require().NoError(err, q)
 		s.Equal(want, got, q)
 	}
-	for _, q := range []string{"SELECT * FROM raw.csv", "SELECT * FROM data.csv", "SELECT * FROM lake.raw.parquet"} {
+	// The broken view names a view: the caller gets its own bind error
+	// (DuckDB's Catalog error for the table inside it), not a refusal as a
+	// name that names nothing.
+	for _, q := range []string{"SELECT id FROM raw.csv", "SELECT id FROM lake.raw.csv"} {
+		_, err := s.query(s.roClient, q)
+		s.Require().Error(err, q)
+		s.Contains(err.Error(), "Table with name gone does not exist", q)
+		s.NotContains(err.Error(), "names no table", q)
+	}
+	for _, q := range []string{
+		"SELECT * FROM raw.tsv", "SELECT * FROM data.csv", "SELECT * FROM lake.raw.parquet", "SELECT * FROM raw.xlsx",
+	} {
 		_, err := s.query(s.roClient, q)
 		s.Require().Error(err, q)
 		s.Equal(codes.PermissionDenied, status.Code(err), "%s: %v", q, err)
