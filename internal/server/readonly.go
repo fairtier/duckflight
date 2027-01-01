@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/fairtier/duckflight/internal/auth"
 	"github.com/fairtier/duckflight/internal/engine"
@@ -55,10 +56,11 @@ func (s *DuckFlightSQLServer) checkReadOnlySQL(ctx context.Context, query string
 	if s.roBoot == nil {
 		return errReadOnlyDisabled
 	}
-	if _, err := s.roBoot.current(); err != nil {
+	p, err := s.roBoot.current()
+	if err != nil {
 		return err
 	}
-	err := s.guard.CheckReadOnly(ctx, query)
+	err = s.guard.CheckReadOnlyResolving(ctx, query, s.tableResolver(p))
 	if err == nil {
 		return nil
 	}
@@ -75,6 +77,30 @@ func (s *DuckFlightSQLServer) checkReadOnlySQL(ctx context.Context, query string
 		return status.Errorf(codes.InvalidArgument, "syntax error: %s", pe.Msg)
 	}
 	return status.Errorf(codes.Internal, "classify statement: %s", err)
+}
+
+// resolveTimeout bounds one name lookup of [DuckFlightSQLServer.tableResolver]:
+// borrowing a connection and binding the name.
+const resolveTimeout = 10 * time.Second
+
+// tableResolver answers the guard's question whether a qualified name that
+// ends in a file type names a table or view, on a connection of the plane
+// the statement will run on: the same catalogs, the same `USE`. It borrows
+// its own connection (released dirty, so it is replaced): the check runs
+// before the statement has one. Only such names reach it, so it costs
+// nothing for ordinary statements; a name it cannot look up in time is
+// refused.
+func (s *DuckFlightSQLServer) tableResolver(p *plane) sqlguard.TableResolver {
+	return func(ctx context.Context, parts []string) (bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+		defer cancel()
+		ac, err := s.acquirePoolConn(ctx, p)
+		if err != nil {
+			return false, err
+		}
+		defer p.engine.Pool.Release(ac)
+		return ac.BindsTable(ctx, parts)
+	}
 }
 
 // refuseReadOnly is for RPCs that only write (bulk ingestion): nothing a

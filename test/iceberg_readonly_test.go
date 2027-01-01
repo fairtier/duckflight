@@ -315,3 +315,37 @@ func (s *IcebergSuite) TestIcebergReadOnly_SecretRotation() {
 	s.Require().NoError(err)
 	s.Equal("1", got)
 }
+
+// TestIcebergReadOnly_FileNamedTables: dlt names tables after resources, so
+// a lake table can be called `json` or `db`. On the read-only plane such a
+// name is resolved against the lake before the parser check lets it
+// through; a name that resolves to nothing there is still refused.
+func (s *IcebergSuite) TestIcebergReadOnly_FileNamedTables() {
+	ctx := context.Background()
+	for _, q := range []string{
+		"CREATE SCHEMA IF NOT EXISTS lake.raw",
+		"DROP TABLE IF EXISTS lake.raw.json",
+		"DROP TABLE IF EXISTS lake.raw.db",
+		"CREATE TABLE lake.raw.json AS SELECT 1 AS id",
+		"CREATE TABLE lake.raw.db AS SELECT 2 AS id",
+	} {
+		_, err := s.client.ExecuteUpdate(ctx, q)
+		s.Require().NoError(err, q)
+	}
+	for q, want := range map[string]string{
+		"SELECT id FROM lake.raw.json":               "1",
+		"SELECT id FROM raw.json":                    "1", // schema raw of the lake, USE lake.default
+		"SELECT id FROM raw.db":                      "2",
+		"SELECT count(*) FROM raw.json, lake.raw.db": "1",
+	} {
+		got, err := s.query(s.roClient, q)
+		s.Require().NoError(err, q)
+		s.Equal(want, got, q)
+	}
+	for _, q := range []string{"SELECT * FROM raw.csv", "SELECT * FROM data.csv", "SELECT * FROM lake.raw.parquet"} {
+		_, err := s.query(s.roClient, q)
+		s.Require().Error(err, q)
+		s.Equal(codes.PermissionDenied, status.Code(err), "%s: %v", q, err)
+		s.Contains(err.Error(), "names no table", q)
+	}
+}

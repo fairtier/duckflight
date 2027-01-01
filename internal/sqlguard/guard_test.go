@@ -349,3 +349,49 @@ func TestClosedGuard(t *testing.T) {
 		t.Fatal("closed guard classified a statement")
 	}
 }
+
+// TestCheckReadOnlyResolving: a qualified name ending in a file type is
+// asked about, and allowed only when it names a table; every other check
+// still applies, and a lookup that fails refuses.
+func TestCheckReadOnlyResolving(t *testing.T) {
+	g := newGuard(t)
+	tables := map[string]bool{"ns.json": true, "lake.raw.db": true}
+	var asked []string
+	resolve := func(_ context.Context, parts []string) (bool, error) {
+		name := strings.Join(parts, ".")
+		asked = append(asked, name)
+		if name == "broken.csv" {
+			return false, errors.New("catalog unreachable")
+		}
+		return tables[name], nil
+	}
+	for _, tc := range []struct {
+		sql   string
+		ok    bool
+		match string
+		ask   string
+	}{
+		{"SELECT * FROM ns.json", true, "", "ns.json"},
+		{`SELECT * FROM "ns"."json"`, true, "", "ns.json"},
+		{"SELECT * FROM lake.raw.db", true, "", "lake.raw.db"},
+		{"SELECT * FROM lake.ns.t JOIN ns.json USING (id)", true, "", "ns.json"},
+		{"SELECT * FROM lake.ns.t", true, "", ""},
+		{"SELECT * FROM data.csv", false, "names no table", "data.csv"},
+		{"SELECT * FROM ns.json JOIN data.csv USING (id)", false, "names no table", "*"}, // the walk's order is a map's
+		{"SELECT * FROM broken.csv", false, "could not check", "broken.csv"},
+		{"SELECT * FROM a.b.c.json", false, "names no table", ""},
+		{`SELECT * FROM dir."f.csv"`, false, "files or URLs", ""},
+		{"SELECT * FROM read_csv('ns.json')", false, "read_csv", ""},
+	} {
+		asked = nil
+		err := g.CheckReadOnlyResolving(context.Background(), tc.sql, resolve)
+		if tc.ok != (err == nil) {
+			t.Errorf("%q: %v, want ok=%v", tc.sql, err, tc.ok)
+		} else if !tc.ok && !strings.Contains(err.Error(), tc.match) {
+			t.Errorf("%q: %v, want it to mention %q", tc.sql, err, tc.match)
+		}
+		if got := strings.Join(asked, ","); tc.ask != "*" && got != tc.ask {
+			t.Errorf("%q asked about %q, want %q", tc.sql, got, tc.ask)
+		}
+	}
+}
