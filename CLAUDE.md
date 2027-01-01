@@ -219,9 +219,12 @@ splits the original text (a script is refused whole), then
 `json_serialize_sql` (which only serializes SELECT nodes) on the guard's own
 isolated instance, then an AST walk — table functions by allowlist, a scalar
 denylist, no path-like replacement scans, and no qualified name that DuckDB
-joins into a file name (`FROM data.csv` is schema `data`, table `csv`;
-`namesFile`, its file-type list reviewed on every DuckDB upgrade like the
-function allowlist). `EXPLAIN` is the one place the guard
+joins into a file name and that names no table (`FROM data.csv` is schema
+`data`, table `csv`; `namesFile`, its file-type list reviewed on every DuckDB
+upgrade like the function allowlist). Such a name is resolved on the plane's
+own instance (`DuckFlightSQLServer.tableResolver` → `ArrowConn.BindsTable`),
+so a real lake table `raw.json` stays readable: never refuse a correct query
+for its name. `EXPLAIN` is the one place the guard
 lexes by hand, and it lexes nothing but ASCII whitespace and the keyword: a
 comment lexer there once ended `--` at `\n` only while DuckDB also ends it at
 `\r`, and checked a different statement than the engine ran.

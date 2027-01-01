@@ -2,7 +2,7 @@ apiVersion: v2
 name: duckflight
 description: Flight SQL server on DuckDB with Iceberg
 type: application
-version: 0.0.24
-appVersion: "0.6.5"
+version: 0.0.25
+appVersion: "0.6.6"
 annotations:
   org.opencontainers.image.source: "https://github.com/fairtier/duckflight"

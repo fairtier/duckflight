@@ -260,6 +260,12 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 	))
 	defer span.End()
 
+	// The probe's own read-only check runs before a connection is held: it
+	// may resolve table names on a connection of its own, and holding one
+	// here while it borrows another starves a small pool.
+	probe := engine.SchemaProbe(query)
+	probeErr := s.checkReadOnlySQL(ctx, probe)
+
 	// Schema probe. Routed through acquireConn so the transaction's or
 	// session's connection-local state (attached catalogs, search_path,
 	// uncommitted rows) is in scope.
@@ -302,8 +308,7 @@ func (s *DuckFlightSQLServer) CreatePreparedStatement(
 	// from executing the statement: a trailing line comment would swallow the
 	// suffix, and `UPDATE … RETURNING x LIMIT 0` is a valid statement that
 	// performs the update.
-	probe := engine.SchemaProbe(query)
-	if err := errors.Join(s.checkReadOnlySQL(ctx, probe), s.checkWrappedProbe(ctx, ac, probe)); err != nil {
+	if err := errors.Join(probeErr, s.checkWrappedProbe(ctx, ac, probe)); err != nil {
 		// Skip the probe, not the statement: DoGet/DoPut classify the
 		// client's own SQL before executing it and refuse it there.
 		span.AddEvent("prepared.schema_unavailable")
@@ -379,6 +384,11 @@ func (s *DuckFlightSQLServer) preparedResultSchema(ctx context.Context, ps *prep
 	if len(ps.getParams()) > 0 || s.checkReadOnlySQL(ctx, ps.query) != nil {
 		return nil
 	}
+	// Checked before a connection is held, as in CreatePreparedStatement.
+	probe := engine.SchemaProbe(ps.query)
+	if s.checkReadOnlySQL(ctx, probe) != nil {
+		return nil
+	}
 	ctx, span := s.tracer.Start(ctx, "prepared.schema", trace.WithAttributes(dbSystem))
 	defer span.End()
 	if s.queryTimeout > 0 {
@@ -397,8 +407,7 @@ func (s *DuckFlightSQLServer) preparedResultSchema(ctx context.Context, ps *prep
 	if !ac.HasProbeableSchema(ctx, ps.query) {
 		return nil
 	}
-	probe := engine.SchemaProbe(ps.query)
-	if errors.Join(s.checkReadOnlySQL(ctx, probe), s.checkWrappedProbe(ctx, ac, probe)) != nil {
+	if s.checkWrappedProbe(ctx, ac, probe) != nil {
 		return nil
 	}
 	rdr, err := ac.Arrow.QueryContext(ctx, probe)

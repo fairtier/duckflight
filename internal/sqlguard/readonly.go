@@ -44,68 +44,144 @@ import (
 //  4. Replacement scans. `FROM 's3://bucket/x.parquet'` or `FROM 'x.csv'` is a
 //     table reference DuckDB turns into a file read at bind time, so a base
 //     table whose name looks like a path or URL is refused, and so is a
-//     qualified name that DuckDB joins into a file name: `FROM data.csv`
-//     ([namesFile]).
+//     qualified name that DuckDB joins into a file name, `FROM data.csv`
+//     ([namesFile]), unless it names a table or view in the catalog
+//     ([Guard.CheckReadOnlyResolving]).
 //
 // This is the parser half of the read-only boundary. The engine half — a
 // separate DuckDB instance with external access off, the lake attached
 // READ_ONLY and configuration locked — is what still holds if something here
 // is missed; see the README's security section.
 func (g *Guard) CheckReadOnly(ctx context.Context, query string) error {
+	return g.CheckReadOnlyResolving(ctx, query, nil)
+}
+
+// TableResolver reports whether a qualified name (its parts as the parser
+// split them) binds to a table or view in the catalog the statement will run
+// in. An error means it could not tell, and the name is refused.
+type TableResolver func(ctx context.Context, parts []string) (bool, error)
+
+// CheckReadOnlyResolving is [Guard.CheckReadOnly] that asks resolve about
+// every qualified name that ends in a file type ([namesFile]): DuckDB reads
+// such a name as a file only when no table of that name binds, so a real
+// table `raw.json` is allowed and `data.csv`, naming nothing, is refused. A
+// nil resolve refuses every such name. resolve runs after the guard's own
+// lock is released, so a slow catalog does not hold up other checks.
+func (g *Guard) CheckReadOnlyResolving(ctx context.Context, query string, resolve TableResolver) error {
+	fileNames, err := g.checkReadOnly(ctx, query)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(fileNames))
+	for _, parts := range fileNames {
+		key := strings.ToLower(quoteParts(parts)) // DuckDB binds names case-insensitively
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		// No table has more than catalog, schema and name.
+		if resolve == nil || len(parts) > 3 {
+			return fileNameViolation(parts)
+		}
+		ok, err := resolve(ctx, parts)
+		if err != nil {
+			return &ResolveError{Name: quoteParts(parts), Err: err}
+		}
+		if !ok {
+			return fileNameViolation(parts)
+		}
+	}
+	return nil
+}
+
+// ResolveError is a name the resolver could not look up: the statement is
+// not run, but it is not a policy refusal either (the catalog was slow or
+// down, the caller's deadline passed). Err is the resolver's error, so a
+// context error or a gRPC status survives for the caller to map.
+type ResolveError struct {
+	Name string
+	Err  error
+}
+
+func (e *ResolveError) Error() string {
+	return fmt.Sprintf("could not check %s against the catalog: %v", e.Name, e.Err)
+}
+
+func (e *ResolveError) Unwrap() error { return e.Err }
+
+func fileNameViolation(parts []string) *Violation {
+	return &Violation{Reason: fmt.Sprintf(
+		"reading files through a table reference is not allowed: %s names no table or view in the catalog, and a qualified name ending in a file type (csv, parquet, json, ...) that names none is read as a file",
+		quoteParts(parts))}
+}
+
+// quoteParts renders a qualified name for a message, each part quoted.
+func quoteParts(parts []string) string {
+	q := make([]string, len(parts))
+	for i, p := range parts {
+		q[i] = `"` + strings.ReplaceAll(p, `"`, `""`) + `"`
+	}
+	return strings.Join(q, ".")
+}
+
+// checkReadOnly is the policy under the guard's lock. It returns the
+// qualified names that end in a file type, for the caller to resolve.
+func (g *Guard) checkReadOnly(ctx context.Context, query string) ([][]string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
-		return errClosed
+		return nil, errClosed
 	}
 
 	switch n, err := g.countStatements(query); {
 	case err != nil:
-		return err
+		return nil, err
 	case n == 0:
-		return &Violation{Reason: "empty query"}
+		return nil, &Violation{Reason: "empty query"}
 	case n > 1:
-		return &Violation{Reason: "only one statement at a time is allowed"}
+		return nil, &Violation{Reason: "only one statement at a time is allowed"}
 	}
 	body, explain, err := stripExplain(query)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	res, err := g.serialize(ctx, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if res.Error {
 		if res.ErrorType == "parser" {
-			return &ParseError{Msg: res.ErrorMessage}
+			return nil, &ParseError{Msg: res.ErrorMessage}
 		}
 		// json_serialize_sql's "Only SELECT statements can be serialized"
 		// is the statement-type refusal. Other error types are refused too
 		// (fail closed) but keep DuckDB's wording.
 		if strings.Contains(res.ErrorMessage, "Only SELECT statements") {
-			return &Violation{Reason: "only SELECT, EXPLAIN, DESCRIBE, SHOW and SUMMARIZE statements are allowed"}
+			return nil, &Violation{Reason: "only SELECT, EXPLAIN, DESCRIBE, SHOW and SUMMARIZE statements are allowed"}
 		}
-		return &Violation{Reason: res.ErrorMessage}
+		return nil, &Violation{Reason: res.ErrorMessage}
 	}
 	switch {
 	case len(res.Statements) == 0 && explain:
-		return &Violation{Reason: "EXPLAIN needs a statement to explain"}
+		return nil, &Violation{Reason: "EXPLAIN needs a statement to explain"}
 	case len(res.Statements) == 0:
-		return &Violation{Reason: "empty query"}
+		return nil, &Violation{Reason: "empty query"}
 	case len(res.Statements) != 1:
 		// Unreachable after countStatements; kept so this function never
 		// passes a script even if that check changes.
-		return &Violation{Reason: "only one statement at a time is allowed"}
+		return nil, &Violation{Reason: "only one statement at a time is allowed"}
 	}
+	var fileNames [][]string
 	for _, raw := range res.Statements {
 		var node any
 		if err := json.Unmarshal(raw, &node); err != nil {
-			return fmt.Errorf("sqlguard: decode statement: %w", err)
+			return nil, fmt.Errorf("sqlguard: decode statement: %w", err)
 		}
-		if err := checkNode(node); err != nil {
-			return err
+		if err := checkNode(node, &fileNames); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return fileNames, nil
 }
 
 // allowedTableFunctions are the table functions a read-only session may call
@@ -157,11 +233,11 @@ var deniedFunctions = map[string]string{
 // descended into, so a table function nested somewhere this code did not
 // anticipate (a CTE, a lateral join, a subquery in a projection) is still
 // found.
-func checkNode(n any) error {
+func checkNode(n any, fileNames *[][]string) error {
 	switch v := n.(type) {
 	case []any:
 		for _, c := range v {
-			if err := checkNode(c); err != nil {
+			if err := checkNode(c, fileNames); err != nil {
 				return err
 			}
 		}
@@ -182,8 +258,8 @@ func checkNode(n any) error {
 					}
 				}
 				if namesFile(parts) {
-					return &Violation{Reason: "reading files through a table reference is not allowed: " +
-						"a qualified name ending in a file type (csv, parquet, json, ...) is read as a file"}
+					// Allowed only if it names a table: the caller resolves it.
+					*fileNames = append(*fileNames, parts)
 				}
 			}
 		}
@@ -193,7 +269,7 @@ func checkNode(n any) error {
 			}
 		}
 		for _, c := range v {
-			if err := checkNode(c); err != nil {
+			if err := checkNode(c, fileNames); err != nil {
 				return err
 			}
 		}
@@ -243,12 +319,12 @@ func tableNameParts(v map[string]any) (name, all []string) {
 // (it strips only .gz and .zst, and reads no bare "ns.gz"); extra refusals
 // cost nothing real. They hold DuckDB 2.0.1's readers (built in and by
 // extension, loaded or not: an extension loaded later adds its types) and
-// belong on the same review on every DuckDB
-// upgrade as [allowedTableFunctions]. The price: a real table named like one
-// (table "json" in namespace "raw") cannot be read on this plane by a
-// qualified name, quoted or not, since quoting does not change the parts.
-// The engine's confinement holds below this check either way: it refuses
-// local files and every URL outside the allowlist.
+// belong on the same review on every DuckDB upgrade as
+// [allowedTableFunctions]. A name it matches is not refused here but handed
+// to the caller's resolver, since a real table may be called like one (dlt
+// names tables after resources: "raw.json"); only one that names no table is
+// refused. The engine's confinement holds below this check either way: it
+// refuses local files and every URL outside the allowlist.
 func namesFile(parts []string) bool {
 	if len(parts) < 2 {
 		return false
