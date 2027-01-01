@@ -42,7 +42,9 @@ import (
 //
 //  4. Replacement scans. `FROM 's3://bucket/x.parquet'` or `FROM 'x.csv'` is a
 //     table reference DuckDB turns into a file read at bind time, so a base
-//     table whose name looks like a path or URL is refused.
+//     table whose name looks like a path or URL is refused, and so is a
+//     qualified name that DuckDB joins into a file name: `FROM data.csv`
+//     ([namesFile]).
 //
 // This is the parser half of the read-only boundary. The engine half — a
 // separate DuckDB instance with external access off, the lake attached
@@ -172,10 +174,19 @@ func checkNode(n any) error {
 					return &Violation{Reason: fmt.Sprintf("table function %q is not allowed", name)}
 				}
 			case "BASE_TABLE":
-				for _, k := range []string{"table_name", "schema_name", "catalog_name"} {
-					if s, _ := v[k].(string); looksLikePath(s) {
+				var parts []string
+				for _, k := range []string{"catalog_name", "schema_name", "table_name"} {
+					s, _ := v[k].(string)
+					if looksLikePath(s) {
 						return &Violation{Reason: "reading files or URLs through a table reference is not allowed"}
 					}
+					if s != "" {
+						parts = append(parts, s)
+					}
+				}
+				if namesFile(parts) {
+					return &Violation{Reason: "reading files through a table reference is not allowed: " +
+						"a qualified name ending in a file type (csv, parquet, json, ...) is read as a file"}
 				}
 			}
 		}
@@ -191,6 +202,52 @@ func checkNode(n any) error {
 		}
 	}
 	return nil
+}
+
+// namesFile reports whether a qualified table name (catalog, schema, table,
+// each part present) is one DuckDB's replacement scans would read as a file
+// when no table of that name binds. DuckDB joins the parts with "." into a
+// path, so `FROM data.csv` (schema "data", table "csv") reads the file
+// data.csv, `FROM f.csv.gz` a compressed one, and `FROM x.duckdb` opens a
+// database file: none of the parts looks like a path on its own. A single
+// part needs a "." to be a file name, which [looksLikePath] already refuses.
+//
+// What counts is the file type at the end, as DuckDB matches it: the last
+// part, or the one before a compression suffix. The list is DuckDB 2.0.1's
+// readers (built in and by extension, loaded or not: an extension loaded
+// later adds its types) and belongs on the same review on every DuckDB
+// upgrade as [allowedTableFunctions]. The price: a real table named like one
+// (table "json" in namespace "raw") cannot be read on this plane by a
+// qualified name, quoted or not, since quoting does not change the parts.
+// The engine's confinement holds below this check either way: it refuses
+// local files and every URL outside the allowlist.
+func namesFile(parts []string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	last := strings.ToLower(parts[len(parts)-1])
+	if compressionSuffixes[last] && len(parts) > 2 {
+		last = strings.ToLower(parts[len(parts)-2])
+	}
+	return fileSuffixes[last] || compressionSuffixes[last]
+}
+
+// fileSuffixes are the file types a DuckDB replacement scan reads. See
+// [namesFile].
+var fileSuffixes = map[string]bool{
+	"csv": true, "tsv": true, "parquet": true,
+	"json": true, "jsonl": true, "ndjson": true, "geojson": true,
+	"avro": true, "arrow": true, "ipc": true, "feather": true,
+	"xlsx": true, "xls": true,
+	"duckdb": true, "ddb": true, "db": true, "sqlite": true, "sqlite3": true,
+	"shp": true, "gpkg": true, "fgb": true, "kml": true, "gml": true,
+	"orc": true, "vortex": true, "lance": true, "txt": true,
+}
+
+// compressionSuffixes wrap a file type ("f.csv.gz").
+var compressionSuffixes = map[string]bool{
+	"gz": true, "gzip": true, "zst": true, "zstd": true,
+	"bz2": true, "xz": true, "lz4": true, "snappy": true,
 }
 
 // looksLikePath reports whether a table name would be taken by DuckDB as a

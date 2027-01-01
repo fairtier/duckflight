@@ -124,3 +124,73 @@ func TestMainEngineLoadExtensions(t *testing.T) {
 		}
 	}
 }
+
+// TestLockedEnginesRefuseDottedFileNames pins the engine half below the
+// parser check's [sqlguard] namesFile rule: DuckDB joins a qualified name
+// that binds to no table into a path (`FROM data.csv` reads ./data.csv, and
+// `dir."f.csv"` reads dir.f.csv), and a locked-down instance, main or
+// read-only, refuses the file read itself. It also pins the one local
+// directory both instances still reach, their own temp_directory, which
+// DuckDB admits implicitly (README, Known gaps).
+func TestLockedEnginesRefuseDottedFileNames(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	spill := filepath.Join(t.TempDir(), "spill")
+	for _, p := range []string{
+		filepath.Join(cwd, "data.csv"), filepath.Join(cwd, "dir.f.csv"),
+		filepath.Join(spill, "f.csv"), filepath.Join(spill, "read-only", "f.csv"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("a\nleaked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(cwd)
+	base := config.Config{MemoryLimit: "256MB", MaxThreads: 1, PoolSize: 1, TempDirectory: spill}
+	mainEng, err := NewEngine(&base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mainEng.Close() }()
+	roCfg := base
+	roCfg.ReadOnly = &config.ReadOnlyConfig{}
+	ro, err := NewReadOnlyEngine(&roCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	const fsOff = "file system operations are disabled by configuration"
+	for name, tc := range map[string]struct {
+		eng     *Engine
+		ownTemp string
+	}{
+		"main":      {mainEng, spill},
+		"read-only": {ro, filepath.Join(spill, "read-only")},
+	} {
+		ac, err := tc.eng.Pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for q, file := range map[string]string{
+			"SELECT * FROM data.csv":     "data.csv",
+			`SELECT * FROM "data"."csv"`: "data.csv",
+			`SELECT * FROM dir."f.csv"`:  "dir.f.csv",
+			"DESCRIBE data.csv":          "data.csv",
+		} {
+			if v, err := queryOne(ctx, ac, q); err == nil {
+				t.Errorf("%s: %q read %q", name, q, v)
+			} else if want := `Cannot access file "` + file + `" - ` + fsOff; !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %q: %v, want %q", name, q, err, want)
+			}
+		}
+		// The residual: DuckDB admits its temp_directory implicitly. If this
+		// starts failing, DuckDB closed it: update the README's Known gaps.
+		if v, err := queryOne(ctx, ac, `SELECT * FROM "`+tc.ownTemp+`/f.csv"`); err != nil || v != "leaked" {
+			t.Errorf("%s: own temp_directory read = %q, %v; README Known gaps says it is readable", name, v, err)
+		}
+		tc.eng.Pool.Discard(ac)
+	}
+}
