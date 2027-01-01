@@ -798,7 +798,8 @@ one's (`<TEMP_DIRECTORY>/read-only`): a read-write client can `read_csv`,
 parser check missed a path. What lies there is the spill of the workspace's
 own queries (DuckDB's block files, nothing of the server's), but a `COPY … TO`
 into it is not counted by `TEMP_DIRECTORY_MAX_MIB`, so a read-write client
-can fill the volume. `TestLockedEnginesRefuseDottedFileNames` pins it.
+can fill the volume. `TestLockedEnginesRefuseDottedFileNames` pins that
+each instance reads a file in its own temp directory.
 Settings tried and rejected: `disabled_filesystems = 'LocalFileSystem'` is
 global and breaks spilling to `temp_directory`; `enable_external_access =
 false` at open time (DSN) prevents loading the Iceberg extensions at all.

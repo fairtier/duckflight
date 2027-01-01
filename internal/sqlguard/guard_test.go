@@ -219,6 +219,8 @@ func TestCheckReadOnly(t *testing.T) {
 		{"describe dotted file name", "DESCRIBE data.csv", deny, "file type"},
 		{"summarize dotted file name", "SUMMARIZE data.csv", deny, "file type"},
 		{"quoted part with a dot", `SELECT * FROM dir."f.csv"`, deny, "files or URLs"},
+		{"path in a middle part of a long name", `FROM a."csv?".b.c`, deny, "files or URLs"},
+		{"file type in a long name", "FROM a.b.c.d.csv", deny, "file type"},
 		{"one-part table named like a type", "SELECT * FROM csv", allow, ""},
 		{"namespace named like a type", "SELECT * FROM lake.db.orders", allow, ""},
 		{"column named like a type", "SELECT t.csv FROM lake.ns.t", allow, ""},

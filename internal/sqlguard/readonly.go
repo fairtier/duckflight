@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -174,14 +175,10 @@ func checkNode(n any) error {
 					return &Violation{Reason: fmt.Sprintf("table function %q is not allowed", name)}
 				}
 			case "BASE_TABLE":
-				var parts []string
-				for _, k := range []string{"catalog_name", "schema_name", "table_name"} {
-					s, _ := v[k].(string)
+				parts, all := tableNameParts(v)
+				for _, s := range all {
 					if looksLikePath(s) {
 						return &Violation{Reason: "reading files or URLs through a table reference is not allowed"}
-					}
-					if s != "" {
-						parts = append(parts, s)
 					}
 				}
 				if namesFile(parts) {
@@ -204,6 +201,35 @@ func checkNode(n any) error {
 	return nil
 }
 
+// tableNameParts returns the parts of a BASE_TABLE's name, and every part
+// to check for a path. A name of more than three parts keeps its middle ones
+// only in qualified_name.path (`FROM a.b.c.d.csv` serializes catalog "a",
+// schema "d", table "csv"), and DuckDB joins the whole path into the file
+// name, so the path is the name when it is there; catalog, schema and table
+// are the fallback, and are checked for a path too.
+func tableNameParts(v map[string]any) (name, all []string) {
+	var path []string
+	if qn, ok := v["qualified_name"].(map[string]any); ok {
+		ps, _ := qn["path"].([]any)
+		for _, p := range ps {
+			if s, ok := p.(string); ok && s != "" {
+				path = append(path, s)
+			}
+		}
+	}
+	var fields []string
+	for _, k := range []string{"catalog_name", "schema_name", "table_name"} {
+		if s, _ := v[k].(string); s != "" {
+			fields = append(fields, s)
+		}
+	}
+	name = fields
+	if len(path) >= len(fields) {
+		name = path
+	}
+	return name, append(slices.Clip(path), fields...)
+}
+
 // namesFile reports whether a qualified table name (catalog, schema, table,
 // each part present) is one DuckDB's replacement scans would read as a file
 // when no table of that name binds. DuckDB joins the parts with "." into a
@@ -212,10 +238,12 @@ func checkNode(n any) error {
 // database file: none of the parts looks like a path on its own. A single
 // part needs a "." to be a file name, which [looksLikePath] already refuses.
 //
-// What counts is the file type at the end, as DuckDB matches it: the last
-// part, or the one before a compression suffix. The list is DuckDB 2.0.1's
-// readers (built in and by extension, loaded or not: an extension loaded
-// later adds its types) and belongs on the same review on every DuckDB
+// What counts is the file type at the end: the last part, or the one before
+// a compression suffix. The lists are a superset of what DuckDB 2.0.1 matches
+// (it strips only .gz and .zst, and reads no bare "ns.gz"); extra refusals
+// cost nothing real. They hold DuckDB 2.0.1's readers (built in and by
+// extension, loaded or not: an extension loaded later adds its types) and
+// belong on the same review on every DuckDB
 // upgrade as [allowedTableFunctions]. The price: a real table named like one
 // (table "json" in namespace "raw") cannot be read on this plane by a
 // qualified name, quoted or not, since quoting does not change the parts.
