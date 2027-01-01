@@ -218,7 +218,10 @@ instance rather than a second pool. Every SQL-bearing RPC first runs
 splits the original text (a script is refused whole), then
 `json_serialize_sql` (which only serializes SELECT nodes) on the guard's own
 isolated instance, then an AST walk — table functions by allowlist, a scalar
-denylist, no path-like replacement scans. `EXPLAIN` is the one place the guard
+denylist, no path-like replacement scans, and no qualified name that DuckDB
+joins into a file name (`FROM data.csv` is schema `data`, table `csv`;
+`namesFile`, its file-type list reviewed on every DuckDB upgrade like the
+function allowlist). `EXPLAIN` is the one place the guard
 lexes by hand, and it lexes nothing but ASCII whitespace and the keyword: a
 comment lexer there once ended `--` at `\n` only while DuckDB also ends it at
 `\r`, and checked a different statement than the engine ran.

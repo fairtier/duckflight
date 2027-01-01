@@ -621,7 +621,12 @@ A read-only request:
    will run, so a script is refused whole, even one of SELECTs; `EXPLAIN` must
    come first (no comment before it) and be followed by whitespace; table functions by allowlist (generators,
    `duckdb_*` catalog functions, `iceberg_snapshots`/`iceberg_metadata`), no
-   `read_*`/`glob`/`query()`/`duckdb_secrets()`/`getenv`/`FROM 'path'` scans.
+   `read_*`/`glob`/`query()`/`duckdb_secrets()`/`getenv`/`FROM 'path'` scans,
+   and no qualified name DuckDB would join into a file name: `FROM data.csv`
+   is schema `data`, table `csv` to the parser, and reads `./data.csv` when no
+   such table binds (so a real table named after a file type, `raw.json`,
+   cannot be read by its qualified name here; the list of types is in
+   `internal/sqlguard/readonly.go`).
    A refusal is `PermissionDenied` with a reason naming the construct; a syntax
    error is `InvalidArgument`;
 3. cannot ingest (`DoPut` bulk ingestion is refused), cannot use a transaction a
@@ -786,6 +791,15 @@ lockdown; a real expiry against an OAuth2-authenticated catalog is not exercised
 The DuckDB-specific `PIVOT t ON … USING …` *statement* is refused (the parser
 check cannot serialize it); the SQL-standard `FROM t PIVOT (… FOR … IN …)`
 and `UNPIVOT` work.
+Each instance can read and list its own `temp_directory`, which DuckDB admits
+implicitly under the lockdown, and the main instance's contains the read-only
+one's (`<TEMP_DIRECTORY>/read-only`): a read-write client can `read_csv`,
+`glob` and `COPY … TO` there, and a read-only one could read its own if the
+parser check missed a path. What lies there is the spill of the workspace's
+own queries (DuckDB's block files, nothing of the server's), but a `COPY … TO`
+into it is not counted by `TEMP_DIRECTORY_MAX_MIB`, so a read-write client
+can fill the volume. `TestLockedEnginesRefuseDottedFileNames` pins that
+each instance reads a file in its own temp directory.
 Settings tried and rejected: `disabled_filesystems = 'LocalFileSystem'` is
 global and breaks spilling to `temp_directory`; `enable_external_access =
 false` at open time (DSN) prevents loading the Iceberg extensions at all.

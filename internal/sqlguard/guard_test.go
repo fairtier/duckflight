@@ -204,6 +204,28 @@ func TestCheckReadOnly(t *testing.T) {
 		{"replacement scan s3", "SELECT * FROM 's3://bucket/x.parquet'", deny, "files or URLs"},
 		{"replacement scan csv", "FROM 'data.csv'", deny, "files or URLs"},
 		{"replacement scan in join", "SELECT * FROM t JOIN 'https://x/y.parquet' USING (id)", deny, "files or URLs"},
+		// DuckDB joins a qualified name that binds to no table into a path:
+		// `data.csv` is schema "data", table "csv", and reads ./data.csv.
+		{"dotted file name", "SELECT * FROM data.csv", deny, "file type"},
+		{"dotted file name, from-first", "FROM data.parquet", deny, "file type"},
+		{"dotted file name, quoted parts", `SELECT * FROM "data"."csv"`, deny, "file type"},
+		{"dotted file name, three parts", "SELECT * FROM a.b.json", deny, "file type"},
+		{"dotted file name, compressed", "SELECT * FROM f.csv.gz", deny, "file type"},
+		{"dotted file name, upper case", "SELECT * FROM DATA.CSV", deny, "file type"},
+		{"dotted database file", "SELECT * FROM x.duckdb", deny, "file type"},
+		{"dotted file name in join", "SELECT * FROM lake.ns.t JOIN data.csv USING (id)", deny, "file type"},
+		{"dotted file name in subquery", "SELECT * FROM (SELECT * FROM data.csv)", deny, "file type"},
+		{"dotted file name in cte", "WITH x AS (FROM data.csv) SELECT * FROM x", deny, "file type"},
+		{"describe dotted file name", "DESCRIBE data.csv", deny, "file type"},
+		{"summarize dotted file name", "SUMMARIZE data.csv", deny, "file type"},
+		{"quoted part with a dot", `SELECT * FROM dir."f.csv"`, deny, "files or URLs"},
+		{"path in a middle part of a long name", `FROM a."csv?".b.c`, deny, "files or URLs"},
+		{"file type in a long name", "FROM a.b.c.d.csv", deny, "file type"},
+		{"one-part table named like a type", "SELECT * FROM csv", allow, ""},
+		{"namespace named like a type", "SELECT * FROM lake.db.orders", allow, ""},
+		{"column named like a type", "SELECT t.csv FROM lake.ns.t", allow, ""},
+		{"information_schema", "SELECT * FROM information_schema.tables", allow, ""},
+		{"two-part lake table", "SELECT * FROM ns.tbl", allow, ""},
 
 		// --- not SQL at all
 		{"empty", "", deny, "empty"},
